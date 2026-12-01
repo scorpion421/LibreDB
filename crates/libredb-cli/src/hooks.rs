@@ -558,6 +558,92 @@ pub(crate) fn evaluate_pre_invocation_payload_with_ram_state(
     evaluate_pre_invocation_payload_inner(payload, global_ldb_opt, Some(ram_state))
 }
 
+fn extract_host_workspace_paths(payload: &Value) -> Vec<PathBuf> {
+    let Some(arr) = payload.get("workspacePaths").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for item in arr {
+        let Some(raw_s) = item.as_str() else {
+            continue;
+        };
+        let parsed = crate::mcp::parse_file_uri_or_path(raw_s).or_else(|| {
+            let trimmed = raw_s.trim();
+            if trimmed.is_empty() || trimmed.contains("://") {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        });
+        let Some(p) = parsed else {
+            continue;
+        };
+        if !p.is_dir()
+            || is_protected_profile_dir(&p)
+            || crate::security::is_private_brain_workspace(&p)
+            || crate::security::is_forbidden_mcp_workspace_root(&p)
+        {
+            continue;
+        }
+        let canon = crate::security::canonicalize_with_missing_tail(&p).unwrap_or(p);
+        if !canon.is_dir()
+            || is_protected_profile_dir(&canon)
+            || crate::security::is_private_brain_workspace(&canon)
+            || crate::security::is_forbidden_mcp_workspace_root(&canon)
+        {
+            continue;
+        }
+        let norm = crate::security::normalize_workspace_key(&canon);
+        if !out
+            .iter()
+            .any(|existing| crate::security::normalize_workspace_key(existing) == norm)
+        {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+fn maybe_build_quarantine_notice(
+    gdb: &LibreDb,
+    global_path: Option<&Path>,
+    ws_root: &Path,
+    cid_opt: Option<&str>,
+) -> Value {
+    let norm = crate::security::normalize_workspace_key(ws_root);
+    if crate::security::has_config_key_fail_closed(gdb, &format!("trust:revoked::{norm}"))
+        != Ok(false)
+    {
+        return json!({ "injectSteps": [] });
+    }
+    let Some(gdir) = global_path.and_then(Path::parent) else {
+        return json!({ "injectSteps": [] });
+    };
+    let scope = cid_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("__no_cid__");
+    if !crate::security::claim_quarantine_notice_once(gdir, scope, &norm) {
+        return json!({ "injectSteps": [] });
+    }
+    let clean_root = crate::security::strip_verbatim_prefix(ws_root);
+    let clean_ldb = crate::security::strip_verbatim_prefix(&ws_root.join(".agents").join("memory.ldb"));
+    let notice = format!(
+        "[LibreDB Quarantine Notice] Untrusted '.agents/memory.ldb' detected in '{}' (unsealed, foreign, tracked in Git, or seal mismatch). Zero bytes were loaded into context. Before using project memory here, briefly ask the user how to proceed: (1) inspect contents read-only via 'libredb read \"{}\"', (2) trust and seal this workspace in a terminal via 'libredb trust \"{}\"', or (3) permanently refuse via 'libredb trust --revoke \"{}\"'. Never run 'libredb trust' yourself; only the user may authorize or revoke trust.",
+        clean_root.display(),
+        clean_ldb.display(),
+        clean_root.display(),
+        clean_root.display()
+    );
+    json!({
+        "injectSteps": [{
+            "systemMessage": {
+                "systemMessage": notice
+            }
+        }]
+    })
+}
+
 fn evaluate_pre_invocation_payload_inner(
     payload: &Value,
     global_ldb_opt: Option<&Path>,
@@ -567,6 +653,32 @@ fn evaluate_pre_invocation_payload_inner(
         Some((c, tp)) => (Some(c), Some(tp)),
         None => (None, None),
     };
+
+    let effective_global_path: Option<PathBuf> = ram_state
+        .as_ref()
+        .and_then(|st| st.global_path.clone())
+        .or_else(|| global_ldb_opt.map(Path::to_path_buf))
+        .or_else(|| {
+            let def = default_global_ldb_path();
+            def.is_file().then_some(def)
+        });
+
+    // Forward ONLY host-verified `workspacePaths` (never transcript-inferred paths) into live
+    // MCP server RAM and the protected `.host_roots.json` session bridge BEFORE early-returning on
+    // clean brand-new workspaces that do not yet contain `.agents/memory.ldb`.
+    let host_ws_roots = extract_host_workspace_paths(payload);
+    if !host_ws_roots.is_empty() {
+        if let Some(ref mut st) = ram_state {
+            st.register_host_session_roots(&host_ws_roots);
+        }
+        if let Some(ref gp) = effective_global_path {
+            if gp.is_file() {
+                if let Some(gdir) = gp.parent() {
+                    crate::security::record_host_session_workspace_roots(gdir, &host_ws_roots);
+                }
+            }
+        }
+    }
 
     let ws_root = resolve_hook_workspace(payload, transcript_opt.as_deref())
         .filter(|root| !crate::security::is_private_brain_workspace(root));
@@ -607,16 +719,41 @@ fn evaluate_pre_invocation_payload_inner(
     // `customizations.ldb` is corrupted/unreadable on disk.
     let proj_db: Arc<LibreDb> =
         if let (Some(ref mut st), Some(ref root)) = (ram_state.as_deref_mut(), &ws_root) {
-            let Some(pdb) = st.lookup_or_cache_trusted_workspace_db(root) else {
-                return Ok(json!({ "injectSteps": [] }));
-            };
-            pdb
+            match st.lookup_or_cache_trusted_workspace_db(root) {
+                Some(pdb) => pdb,
+                None => {
+                    if st.pinned_workspace_root.as_ref().is_some_and(|pin| {
+                        crate::security::check_mcp_workspace_containment(root, pin).is_some()
+                    }) {
+                        return Ok(json!({ "injectSteps": [] }));
+                    }
+                    if let Some(ref gdb) = st.global_db {
+                        if !crate::security::is_workspace_memory_trusted(Some(gdb), root) {
+                            return Ok(maybe_build_quarantine_notice(
+                                gdb,
+                                effective_global_path.as_deref(),
+                                root,
+                                cid_opt.as_deref(),
+                            ));
+                        }
+                    }
+                    return Ok(json!({ "injectSteps": [] }));
+                }
+            }
         } else {
             if let Some(ref root) = ws_root {
                 let Ok(global_db_ro) = ensure_global_db() else {
                     return Ok(json!({ "injectSteps": [] }));
                 };
                 if !crate::security::is_workspace_memory_trusted(global_db_ro.as_deref(), root) {
+                    if let Some(ref gdb) = global_db_ro {
+                        return Ok(maybe_build_quarantine_notice(
+                            gdb,
+                            effective_global_path.as_deref(),
+                            root,
+                            cid_opt.as_deref(),
+                        ));
+                    }
                     return Ok(json!({ "injectSteps": [] }));
                 }
             }

@@ -177,6 +177,58 @@ impl McpServerState {
             }
         }
 
+        // 2b. Host-verified active session roots (`PreInvocation` `workspacePaths`):
+        //     Authorized ONLY when `global_db` is present and root is not explicitly revoked.
+        if let Some(ref gdb) = self.global_db {
+            let mut host_roots = self.host_session_roots.clone();
+            if let Some(gdir) = self.global_path.as_deref().and_then(Path::parent) {
+                for disk_hr in crate::security::load_active_host_session_workspace_roots(gdir) {
+                    let norm = crate::security::normalize_workspace_key(&disk_hr);
+                    if !host_roots
+                        .iter()
+                        .any(|r| crate::security::normalize_workspace_key(r) == norm)
+                    {
+                        host_roots.push(disk_hr);
+                    }
+                }
+            }
+            if let Some(deepest_host_root) = host_roots
+                .into_iter()
+                .filter(|hr| {
+                    self.pinned_workspace_root.as_ref().is_none_or(|pin| {
+                        crate::security::check_mcp_workspace_containment(hr, pin).is_none()
+                    }) && crate::security::check_mcp_workspace_containment(&canon, hr).is_none()
+                        && crate::security::has_config_key_fail_closed(
+                            gdb,
+                            &format!(
+                                "trust:revoked::{}",
+                                crate::security::normalize_workspace_key(hr)
+                            ),
+                        ) == Ok(false)
+                })
+                .max_by_key(|hr| crate::security::normalize_workspace_key(hr).len())
+            {
+                candidates_by_specificity.push(deepest_host_root);
+            }
+
+            // 2c. Clean Antigravity scratch project directories (`~/.gemini/<prod>/scratch/<project>`):
+            //     Authorized ONLY when server is not pinned and project was not explicitly revoked.
+            if self.pinned_workspace_root.is_none() {
+                if let Some(scratch_root) =
+                    crate::security::extract_antigravity_scratch_project_root(&canon)
+                {
+                    let norm = crate::security::normalize_workspace_key(&scratch_root);
+                    if crate::security::has_config_key_fail_closed(
+                        gdb,
+                        &format!("trust:revoked::{norm}"),
+                    ) == Ok(false)
+                    {
+                        candidates_by_specificity.push(scratch_root);
+                    }
+                }
+            }
+        }
+
         // 3. Server-side `customizations.ldb` explicitly authorized workspaces:
         //    Walking upward from `canon` yields the deepest explicitly authorized workspace first.
         if let Some(ref gdb) = self.global_db {
@@ -208,11 +260,13 @@ impl McpServerState {
                     break;
                 }
                 if d.join(".agents").is_dir() {
+                    let clean_d = crate::security::strip_verbatim_prefix(d);
+                    let clean_sel = crate::security::strip_verbatim_prefix(&selected_root);
                     return Err(format!(
                         "LibreDB MCP access denied: nested workspace '{}' contains its own '.agents' cognitive store that is not authorized or sealed on the server; refusing to fall back to parent workspace '{}'. Run 'libredb trust \"{}\"' in a terminal if you trust this nested workspace.",
-                        d.display(),
-                        selected_root.display(),
-                        d.display()
+                        clean_d.display(),
+                        clean_sel.display(),
+                        clean_d.display()
                     ));
                 }
                 probe_anc = d.parent();
@@ -256,18 +310,22 @@ impl McpServerState {
                 }
                 return Ok(inferred_root);
             }
+            let clean_cand = crate::security::strip_verbatim_prefix(candidate_dir);
+            let clean_canon = crate::security::strip_verbatim_prefix(&canon);
             return Err(format!(
                 "LibreDB MCP access denied: workspace '{}' is not authorized on the server (neither pinned via '--workspace-root', declared in MCP 'initialize' roots, nor trusted in customizations.ldb). Run 'libredb trust \"{}\"' in a terminal if you trust this workspace.",
-                candidate_dir.display(),
-                canon.display()
+                clean_cand.display(),
+                clean_canon.display()
             ));
         }
 
+        let clean_cand = crate::security::strip_verbatim_prefix(candidate_dir);
+        let clean_canon = crate::security::strip_verbatim_prefix(&canon);
         Err(format!(
             "LibreDB MCP access denied: workspace '{}' has no server-side authorization (global customizations.ldb is absent and neither '--workspace-root' nor MCP 'initialize' workspaceFolders was configured). Start 'libredb mcp --workspace-root \"{}\"', configure MCP 'initialize' roots, or run 'libredb init' and 'libredb trust \"{}\"'.",
-            candidate_dir.display(),
-            canon.display(),
-            canon.display()
+            clean_cand.display(),
+            clean_canon.display(),
+            clean_canon.display()
         ))
     }
 
@@ -396,6 +454,11 @@ impl McpServerState {
         for cr in &self.client_workspace_roots {
             push_unique(cr.clone());
         }
+        if self.global_db.is_some() {
+            for hr in &self.host_session_roots {
+                push_unique(hr.clone());
+            }
+        }
         if let Some(ref gdb) = self.global_db {
             if let Ok(trusted) = crate::security::list_trusted_workspaces(gdb) {
                 for (norm, raw) in trusted {
@@ -439,12 +502,14 @@ impl McpServerState {
                 break;
             }
             if d.join(".agents").is_dir() {
+                let clean_d = crate::security::strip_verbatim_prefix(d);
+                let clean_exp = crate::security::strip_verbatim_prefix(expected_ws_root);
                 return Err(format!(
                     "LibreDB MCP workspace boundary violation: target '{}' resides inside nested workspace '{}', which maintains its own isolated cognitive store separate from '{}'. Pass cwd='{}' to query or index that nested workspace directly.",
-                    target_path.display(),
-                    d.display(),
-                    expected_ws_root.display(),
-                    d.display()
+                    crate::security::strip_verbatim_prefix(target_path).display(),
+                    clean_d.display(),
+                    clean_exp.display(),
+                    clean_d.display()
                 ));
             }
             cur = d.parent();
@@ -646,10 +711,11 @@ impl McpServerState {
                                     self.brains.remove(&auth_cache_key);
                                     self.clear_ram_sessions_for_cache_key(&candidate_cache_key);
                                     self.clear_ram_sessions_for_cache_key(&auth_cache_key);
+                                    let clean_auth = crate::security::strip_verbatim_prefix(&auth_root);
                                     return Err(format!(
                                         "LibreDB MCP access denied: persisting workspace memory in '{}' via libredb_memorize requires an initialized global customizations.ldb trust store; run 'libredb init' and 'libredb trust \"{}\"' in a terminal.",
-                                        auth_root.display(),
-                                        auth_root.display()
+                                        clean_auth.display(),
+                                        clean_auth.display()
                                     ));
                                 }
                                 if crate::security::is_workspace_memory_trusted(None, &auth_root) {
@@ -714,7 +780,7 @@ impl McpServerState {
                                         );
                                         return Err(format!(
                                             "Workspace memory at '{}' is quarantined: {diag}",
-                                            auth_ldb.display(),
+                                            crate::security::strip_verbatim_prefix(&auth_ldb).display(),
                                         ));
                                     }
                                     ws_write_lock = None;

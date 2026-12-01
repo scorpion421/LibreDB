@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.7] - 2026-12-01
+
+### Added
+- **Host-verified session workspace authorization and clean scratch project support (`PreInvocation`, `MCP` server)**: Active `Antigravity` workspace roots and new scratch project folders are now recognized automatically when starting fresh projects, enabling immediate memory persistence and `HMAC-SHA256` sealing without manual `libredb trust` prompts while keeping any existing unsealed, foreign, tampered, or Git-tracked `.agents/memory.ldb` strictly quarantined.
+- **One-time workspace quarantine prompt (`PreInvocation`)**: When opening a workspace that already contains an untrusted `.agents/memory.ldb`, `LibreDB` now surfaces a single fixed prompt instructing the assistant to ask whether to inspect read-only (`libredb read`), seal locally (`libredb trust`), or permanently ignore (`libredb trust --revoke`) without ever loading untrusted bytes or notifying again after revocation.
+- **Explicit database path reporting in `libredb status` / `stats`**: Displays the resolved database file path and explicitly notes when falling back to global `customizations.ldb` or an ephemeral cache because no local `.agents/memory.ldb` exists yet.
+- **`WinUI 3` startup and unpackaged publishing guidance (`skills/windows-app-design/SKILL.md`)**: Documented constructor event guards against premature `SelectionChanged`/`TextChanged` exceptions (`0xC000027B`) and `.xbf`/`.pri` XAML asset copying for unpackaged (`WindowsPackageType=None`) self-contained builds.
+
+### Fixed
+- **Full guardrails and edit tracking for standalone `scratch/<project>` workspaces (`PreToolUse`)**: Narrowed scratch path exemptions strictly to per-conversation artifact folders so real projects created under `~/.gemini/antigravity/scratch/<project>` receive complete code guardrails and edit tracking.
+- **Zero Trust shell enforcement and clean Windows UNC paths (`PreToolUse`, `MCP` hints)**: Blocked agents from executing mutating `libredb trust` commands or tampering with host session state files via shell commands while preserving read-only `libredb trust --list`, and stripped raw Windows `\\?\UNC\` verbatim prefixes from user-facing CLI hints.
+
 ## [2.4.6] - 2026-11-18
 
 ### Fixed

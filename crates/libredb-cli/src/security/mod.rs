@@ -226,6 +226,257 @@ pub fn is_private_brain_workspace(ws_root: &Path) -> bool {
     .any(|pat| norm.contains(pat) || norm.ends_with(pat.trim_end_matches('/')))
 }
 
+const HOST_ROOTS_FILENAME: &str = ".host_roots.json";
+const QUARANTINE_NOTIFIED_FILENAME: &str = ".quarantine_notified.json";
+const HOST_SESSION_TTL_SECS: u64 = 24 * 3600;
+const HOST_SESSION_REFRESH_COOLDOWN_SECS: u64 = 60;
+const MAX_HOST_SESSION_ROOTS: usize = 64;
+const MAX_QUARANTINE_NOTICES: usize = 128;
+const MAX_SIDECAR_JSON_BYTES: u64 = 256 * 1024;
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn is_symlink_path(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn read_bounded_sidecar_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    if is_symlink_path(path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SIDECAR_JSON_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_private_json_atomic(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if !parent.is_dir() || is_symlink_path(parent) || is_symlink_path(path) {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(".state.json");
+    let tmp_path = parent.join(format!("{fname}.tmp.{}.{nanos}", std::process::id()));
+
+    let write_res = {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true).mode(0o600);
+            opts.open(&tmp_path).and_then(|mut f| {
+                f.write_all(bytes)?;
+                f.sync_all()?;
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            opts.open(&tmp_path).and_then(|mut f| {
+                f.write_all(bytes)?;
+                f.sync_all()
+            })
+        }
+    };
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(path);
+            let _ = fs::rename(&tmp_path, path);
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+/// Resolves the project root `<home>/.gemini/{antigravity,antigravity-ide,antigravity-cli}/scratch/<project>`
+/// when `path` points to `<project>` or inside it, failing closed on `scratch` itself or any symlink
+/// escaping outside `scratch/`.
+pub fn extract_antigravity_scratch_project_root(path: &Path) -> Option<PathBuf> {
+    let canon = canonicalize_with_missing_tail(path)?;
+    let canon_norm = normalize_workspace_key(&canon);
+    let home_canon = canonicalize_with_missing_tail(&user_home_dir()).unwrap_or_else(user_home_dir);
+    for prod in ["antigravity", "antigravity-ide", "antigravity-cli"] {
+        let scratch_dir = home_canon.join(".gemini").join(prod).join("scratch");
+        let scratch_canon = canonicalize_with_missing_tail(&scratch_dir).unwrap_or(scratch_dir);
+        let base_norm = normalize_workspace_key(&scratch_canon);
+        let prefix = format!("{base_norm}/");
+        if let Some(rel) = canon_norm.strip_prefix(&prefix) {
+            let seg = rel.split('/').next().unwrap_or("");
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return None;
+            }
+            let proj_root = scratch_canon.join(seg);
+            if !proj_root.is_dir() {
+                return None;
+            }
+            let proj_canon = canonicalize_with_missing_tail(&proj_root)?;
+            let proj_norm = normalize_workspace_key(&proj_canon);
+            if proj_norm.starts_with(&prefix) && !is_forbidden_mcp_workspace_root(&proj_canon) {
+                return Some(proj_canon);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct HostSessionRootsFile {
+    entries: Vec<HostSessionRootEntry>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct HostSessionRootEntry {
+    norm: String,
+    path: String,
+    seen_at: u64,
+}
+
+pub(crate) fn record_host_session_workspace_roots(global_dir: &Path, roots: &[PathBuf]) {
+    if roots.is_empty() || !global_dir.is_dir() || is_symlink_path(global_dir) {
+        return;
+    }
+    let state_path = global_dir.join(HOST_ROOTS_FILENAME);
+    let now = current_unix_secs();
+    let mut state: HostSessionRootsFile =
+        read_bounded_sidecar_json(&state_path).unwrap_or_default();
+
+    state.entries.retain(|e| {
+        e.seen_at <= now.saturating_add(300)
+            && now.saturating_sub(e.seen_at) <= HOST_SESSION_TTL_SECS
+            && Path::new(&e.path).is_dir()
+    });
+
+    let mut changed = false;
+    for raw in roots {
+        let Some(canon) = canonicalize_with_missing_tail(raw) else {
+            continue;
+        };
+        if !canon.is_dir()
+            || is_forbidden_mcp_workspace_root(&canon)
+            || is_private_brain_workspace(&canon)
+        {
+            continue;
+        }
+        let norm = normalize_workspace_key(&canon);
+        let path_str = strip_verbatim_prefix(&canon).to_string_lossy().into_owned();
+        if let Some(existing) = state.entries.iter_mut().find(|e| e.norm == norm) {
+            if now.saturating_sub(existing.seen_at) >= HOST_SESSION_REFRESH_COOLDOWN_SECS
+                || existing.path != path_str
+            {
+                existing.path = path_str;
+                existing.seen_at = now;
+                changed = true;
+            }
+        } else {
+            state.entries.push(HostSessionRootEntry {
+                norm,
+                path: path_str,
+                seen_at: now,
+            });
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return;
+    }
+    state.entries.sort_by(|a, b| b.seen_at.cmp(&a.seen_at));
+    state.entries.truncate(MAX_HOST_SESSION_ROOTS);
+    if let Ok(bytes) = serde_json::to_vec(&state) {
+        write_private_json_atomic(&state_path, &bytes);
+    }
+}
+
+pub(crate) fn load_active_host_session_workspace_roots(global_dir: &Path) -> Vec<PathBuf> {
+    if !global_dir.is_dir() || is_symlink_path(global_dir) {
+        return Vec::new();
+    }
+    let state_path = global_dir.join(HOST_ROOTS_FILENAME);
+    let Some(state) = read_bounded_sidecar_json::<HostSessionRootsFile>(&state_path) else {
+        return Vec::new();
+    };
+    let now = current_unix_secs();
+    let mut out = Vec::new();
+    for entry in state.entries {
+        if entry.seen_at > now.saturating_add(300)
+            || now.saturating_sub(entry.seen_at) > HOST_SESSION_TTL_SECS
+        {
+            continue;
+        }
+        let p = PathBuf::from(&entry.path);
+        if p.is_dir()
+            && !is_forbidden_mcp_workspace_root(&p)
+            && !is_private_brain_workspace(&p)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct QuarantineNoticeFile {
+    entries: Vec<QuarantineNoticeEntry>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct QuarantineNoticeEntry {
+    key: String,
+    seen_at: u64,
+}
+
+pub(crate) fn claim_quarantine_notice_once(
+    global_dir: &Path,
+    scope_cid: &str,
+    ws_norm: &str,
+) -> bool {
+    if !global_dir.is_dir() || is_symlink_path(global_dir) {
+        return false;
+    }
+    let state_path = global_dir.join(QUARANTINE_NOTIFIED_FILENAME);
+    let now = current_unix_secs();
+    let mut state: QuarantineNoticeFile =
+        read_bounded_sidecar_json(&state_path).unwrap_or_default();
+    state.entries.retain(|e| {
+        e.seen_at <= now.saturating_add(300)
+            && now.saturating_sub(e.seen_at) <= HOST_SESSION_TTL_SECS
+    });
+    let key = format!("{scope_cid}::{ws_norm}");
+    if state.entries.iter().any(|e| e.key == key) {
+        return false;
+    }
+    state.entries.push(QuarantineNoticeEntry { key, seen_at: now });
+    state.entries.sort_by(|a, b| b.seen_at.cmp(&a.seen_at));
+    state.entries.truncate(MAX_QUARANTINE_NOTICES);
+    if let Ok(bytes) = serde_json::to_vec(&state) {
+        write_private_json_atomic(&state_path, &bytes);
+    }
+    true
+}
+
 
 pub(super) fn secure_zero(buf: &mut [u8]) {
     for b in buf.iter_mut() {

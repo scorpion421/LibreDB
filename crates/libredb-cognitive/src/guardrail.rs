@@ -299,7 +299,238 @@ pub fn check_command_guardrails(cmd_line: &str) -> Option<GuardrailViolation> {
         });
     }
 
+    // 6. Block agents from executing mutating `libredb trust` via run_command (Zero Trust invariant).
+    if detect_mutating_libredb_trust_command(trimmed) {
+        return Some(GuardrailViolation {
+            rule: "no-agent-self-trust".to_owned(),
+            severity: "CRITICAL".to_owned(),
+            file: "<command>".to_owned(),
+            line: 1,
+            message: "Agents must never run mutating 'libredb trust' commands to self-authorize, seal, or revoke workspaces. Ask the user to run 'libredb trust \"<path>\"' or 'libredb trust --revoke \"<path>\"' directly in a terminal (read-only 'libredb trust --list' is allowed).".to_owned(),
+            snippet: truncate_ascii_safe(trimmed, 100),
+        });
+    }
+
     None
+}
+
+fn split_command_segments(cmd: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b';' || b == b'\n' || b == b'\r' || b == b'|' {
+            segments.push(&cmd[start..i]);
+            if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+            continue;
+        }
+        if b == b'&' {
+            if bytes.get(i + 1) == Some(&b'&') {
+                segments.push(&cmd[start..i]);
+                i += 2;
+                start = i;
+                continue;
+            }
+            if !cmd[start..i].trim().is_empty() {
+                segments.push(&cmd[start..i]);
+                i += 1;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start < cmd.len() {
+        segments.push(&cmd[start..]);
+    }
+    segments
+}
+
+fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    for ch in seg.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            in_token = true;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            in_token = true;
+        } else if ch.is_ascii_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            cur.push(ch);
+            in_token = true;
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_env_assignment_token(tok: &str) -> bool {
+    if let Some((name, _)) = tok.split_once('=') {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    } else {
+        false
+    }
+}
+
+fn executable_basename_lower(tok: &str) -> String {
+    let norm = tok.replace('\\', "/");
+    norm.rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .to_ascii_lowercase()
+}
+
+fn detect_mutating_libredb_trust_command(cmd: &str) -> bool {
+    detect_mutating_libredb_trust_inner(cmd, 0)
+}
+
+fn detect_mutating_libredb_trust_inner(cmd: &str, depth: usize) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    for seg in split_command_segments(cmd) {
+        let tokens = tokenize_shell_segment(seg);
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let low = tokens[idx].to_ascii_lowercase();
+            if matches!(low.as_str(), "&" | "." | "sudo" | "env")
+                || is_env_assignment_token(&tokens[idx])
+            {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        if idx >= tokens.len() {
+            continue;
+        }
+
+        let bin = executable_basename_lower(&tokens[idx]);
+        if matches!(
+            bin.as_str(),
+            "pwsh"
+                | "pwsh.exe"
+                | "powershell"
+                | "powershell.exe"
+                | "cmd"
+                | "cmd.exe"
+                | "sh"
+                | "bash"
+                | "zsh"
+        ) {
+            let mut j = idx + 1;
+            while j + 1 < tokens.len() {
+                let flag_low = tokens[j].to_ascii_lowercase();
+                if matches!(flag_low.as_str(), "-c" | "-command" | "/c") {
+                    if detect_mutating_libredb_trust_inner(&tokens[j + 1], depth + 1) {
+                        return true;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            continue;
+        }
+
+        if !matches!(bin.as_str(), "libredb" | "libredb.exe") {
+            continue;
+        }
+        let mut j = idx + 1;
+        let mut seen_subcmd: Option<String> = None;
+        while j < tokens.len() {
+            let tok = tokens[j].as_str();
+            let low = tok.to_ascii_lowercase();
+            if low == "--global" || low == "-g" {
+                j += 2;
+                continue;
+            }
+            if low.starts_with("--global=") {
+                j += 1;
+                continue;
+            }
+            if tok.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            seen_subcmd = Some(low);
+            j += 1;
+            break;
+        }
+
+        if seen_subcmd.as_deref() != Some("trust") {
+            continue;
+        }
+
+        let mut has_readonly_flag = false;
+        let mut has_mutating_or_positional = false;
+        while j < tokens.len() {
+            let tok = tokens[j].as_str();
+            let low = tok.to_ascii_lowercase();
+            if low == "--global" || low == "-g" {
+                j += 2;
+                continue;
+            }
+            if low.starts_with("--global=") {
+                j += 1;
+                continue;
+            }
+            if matches!(low.as_str(), "--list" | "--help" | "-h") {
+                has_readonly_flag = true;
+            } else {
+                has_mutating_or_positional = true;
+            }
+            j += 1;
+        }
+
+        if !has_readonly_flag || has_mutating_or_positional {
+            return true;
+        }
+    }
+    false
 }
 
 fn schtasks_is_mutating(cmd_low: &str) -> bool {
@@ -384,11 +615,14 @@ fn detect_git_exec_or_vault_tamper_command(cmd_low: &str) -> Option<&'static str
             );
         }
     }
-    if (cmd_low.contains(".vault.key") || cmd_low.contains(".seal_locks"))
+    if (cmd_low.contains(".vault.key")
+        || cmd_low.contains(".seal_locks")
+        || cmd_low.contains(".host_roots.json")
+        || cmd_low.contains(".quarantine_notified.json"))
         && !is_readonly_code_search_command(cmd_low)
     {
         return Some(
-            "Direct shell access to LibreDB '.vault.key' or '.seal_locks' security state is prohibited.",
+            "Direct shell access to LibreDB '.vault.key', '.seal_locks', '.host_roots.json', or '.quarantine_notified.json' security state is prohibited.",
         );
     }
     None
@@ -1067,7 +1301,7 @@ pub fn is_sensitive_staged_file(rel_path: &str, allowed_patterns: &[String]) -> 
 
 pub fn is_test_or_scratch_path(path_str: &str) -> bool {
     let norm = path_str.to_ascii_lowercase().replace('\\', "/");
-    norm.contains("/scratch/")
+    norm.contains("/brain/") && norm.contains("/scratch/")
 }
 
 fn find_emoji_codepoint(s: &str) -> Option<char> {
@@ -1457,5 +1691,57 @@ mod tests {
         assert_eq!(report.files_checked, 1);
         assert!(report.violations.is_empty());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scratch_path_narrowing_and_agent_self_trust_command_guardrail() {
+        assert!(is_test_or_scratch_path(
+            r"C:\Users\Claymore\.gemini\antigravity\brain\abc-123\scratch\probe.py"
+        ));
+        assert!(!is_test_or_scratch_path(
+            r"C:\Users\Claymore\.gemini\antigravity\scratch\aether256\aether256.py"
+        ));
+
+        for blocked in [
+            r#"libredb trust "C:\Foo""#,
+            r#"& "C:\Users\Claymore\.gemini\libredb\bin\libredb.exe" trust ."#,
+            r"libredb trust --revoke C:\Foo",
+            r"echo ok && libredb trust C:\Foo",
+            r#"pwsh -Command "libredb trust C:\Foo""#,
+            r"libredb trust --list C:\Foo",
+            r"libredb trust",
+        ] {
+            let v = check_command_guardrails(blocked);
+            assert!(
+                v.is_some_and(|x| x.rule == "no-agent-self-trust"),
+                "expected no-agent-self-trust block for '{blocked}'"
+            );
+        }
+
+        for allowed in [
+            "libredb trust --list",
+            r"libredb trust --list --global C:\x\customizations.ldb",
+            "libredb trust --help",
+            r#"git commit -m "block libredb trust from agent""#,
+            r#"rg "libredb trust" crates/"#,
+            r#"rg ".host_roots.json" crates/"#,
+        ] {
+            let v = check_command_guardrails(allowed);
+            assert!(
+                v.is_none(),
+                "expected allowed command for '{allowed}', got: {v:?}"
+            );
+        }
+
+        for tamper in [
+            r"cat ~/.gemini/libredb/.host_roots.json",
+            r"Remove-Item C:\Users\u\.gemini\libredb\.quarantine_notified.json",
+        ] {
+            let v = check_command_guardrails(tamper);
+            assert!(
+                v.is_some_and(|x| x.rule == "no-git-exec-hijack-or-vault-tamper"),
+                "expected vault/session tamper block for '{tamper}'"
+            );
+        }
     }
 }

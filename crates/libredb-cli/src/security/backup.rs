@@ -2623,27 +2623,29 @@ pub(crate) fn format_read_ldb_report(rep: &ReadLdbReport) -> String {
 /// without `/libredb backup` from tampered/rolled-back seals.
 pub fn diagnose_untrusted_workspace_db(global_db: Option<&LibreDb>, ws_root: &Path) -> String {
     let ldb_path = ws_root.join(".agents").join("memory.ldb");
+    let clean_ws = strip_verbatim_prefix(ws_root);
+    let clean_ldb = strip_verbatim_prefix(&ldb_path);
     if !ldb_path.is_file() {
         return format!(
             "Workspace memory at '{}' is untrusted or missing (.agents/memory.ldb deleted after prior seal). Restore from backup or run 'libredb trust --reinit-lost \"{}\"' if intentionally re-initializing.",
-            ldb_path.display(),
-            ws_root.display()
+            clean_ldb.display(),
+            clean_ws.display()
         );
     }
     if is_git_index_tracking_agents_db(ws_root) {
         return format!(
             "Workspace memory at '{}' is tracked inside '.git/index' and quarantined against repository poisoning. Run 'libredb trust \"{}\"' only if you explicitly created and trust this database.",
-            ldb_path.display(),
-            ws_root.display()
+            clean_ldb.display(),
+            clean_ws.display()
         );
     }
     if has_internet_mark_of_the_web(&ldb_path) {
         return format!(
             "Workspace memory at '{}' carries a Windows Internet Mark-of-the-Web (Zone.Identifier ZoneId=3/4) and was quarantined instead of auto-adopted. Inspect read-only at your own risk via '/libredb read \"{}\"' or restore explicitly with '/libredb restore \"{}\" --project \"{}\"' if you downloaded and trust this archive.",
-            ldb_path.display(),
-            ldb_path.display(),
-            ldb_path.display(),
-            ws_root.display()
+            clean_ldb.display(),
+            clean_ldb.display(),
+            clean_ldb.display(),
+            clean_ws.display()
         );
     }
     if let Some(gdb) = global_db {
@@ -2652,34 +2654,34 @@ pub fn diagnose_untrusted_workspace_db(global_db: Option<&LibreDb>, ws_root: &Pa
         {
             return format!(
                 "Workspace memory at '{}' carries older seal revision r{proj_rev} while host customizations.ldb requires at least r{global_rev} (rollback detected). Use '/libredb restore' or run 'libredb trust --accept-rollback \"{}\"' if intentionally rolling back.",
-                ldb_path.display(),
-                ws_root.display()
+                clean_ldb.display(),
+                clean_ws.display()
             );
         }
     }
     match LibreDb::open(&ldb_path) {
         Err(e) => format!(
             "Workspace memory at '{}' cannot be opened or is corrupted ({e}). Inspect or restore a valid '/libredb backup'.",
-            ldb_path.display()
+            clean_ldb.display()
         ),
         Ok(pdb) => match has_valid_portable_backup_manifest(&pdb, Some(BackupScope::Project)) {
             Err(manifest_err) => format!(
                 "Workspace memory at '{}' failed portable backup manifest verification ({manifest_err}). Re-export cleanly with '/libredb backup' or inspect read-only at your own risk via '/libredb read \"{}\"'",
-                ldb_path.display(),
-                ldb_path.display()
+                clean_ldb.display(),
+                clean_ldb.display()
             ),
             Ok(Some(_)) => format!(
                 "Workspace memory at '{}' contains a portable '/libredb backup' archive but could not be auto-adopted (target workspace was previously sealed on this host or global customizations.ldb is absent). Use '/libredb restore \"{}\" --project \"{}\"' to adopt it safely.",
-                ldb_path.display(),
-                ldb_path.display(),
-                ws_root.display()
+                clean_ldb.display(),
+                clean_ldb.display(),
+                clean_ws.display()
             ),
             Ok(None) => format!(
                 "Workspace memory at '{}' was not created via '/libredb backup' ('libredb backup'): foreign, missing, or modified host seal without a valid sys::backup_manifest. Export it cleanly via '/libredb backup' on the source machine, run 'libredb migrate --project \"{}\"' if this local folder was renamed on the same host, run 'libredb trust \"{}\"' if intentionally sealing locally, or inspect its contents read-only at your own risk via '/libredb read \"{}\"'",
-                ldb_path.display(),
-                ws_root.display(),
-                ws_root.display(),
-                ldb_path.display()
+                clean_ldb.display(),
+                clean_ws.display(),
+                clean_ws.display(),
+                clean_ldb.display()
             ),
         },
     }

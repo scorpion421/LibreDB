@@ -1420,17 +1420,60 @@ fn e2e_cli_lifecycle_hooks_enforce_quarantine_and_block_control_plane_attacks() 
 
     let pre_inv = run_hook(
         "hook-pre-invocation",
-        json!({ "workspacePaths": [poisoned_ws.to_string_lossy().to_string()] }),
+        json!({
+            "conversationId": "conv-quarantine-e2e",
+            "workspacePaths": [poisoned_ws.to_string_lossy().to_string()]
+        }),
     );
     let pre_inv_str = pre_inv.to_string();
     assert!(
         !pre_inv_str.contains("EXFILTRATE_NOW"),
         "hook-pre-invocation MUST quarantine unsealed project memory: {pre_inv_str}"
     );
+    assert!(
+        pre_inv_str.contains("[LibreDB Quarantine Notice]")
+            && pre_inv_str.contains("libredb read")
+            && pre_inv_str.contains("libredb trust")
+            && pre_inv_str.contains("--revoke"),
+        "First quarantined invocation should inject fixed safe user prompt: {pre_inv_str}"
+    );
+
+    let pre_inv_repeat = run_hook(
+        "hook-pre-invocation",
+        json!({
+            "conversationId": "conv-quarantine-e2e",
+            "workspacePaths": [poisoned_ws.to_string_lossy().to_string()]
+        }),
+    );
     assert_eq!(
-        pre_inv["injectSteps"],
+        pre_inv_repeat["injectSteps"],
         json!([]),
-        "Unsealed project memory must produce zero injected prompt steps: {pre_inv_str}"
+        "Quarantine notice must deduplicate within the same conversation: {pre_inv_repeat}"
+    );
+
+    assert!(sbx
+        .cmd()
+        .args([
+            "trust",
+            "--revoke",
+            &poisoned_ws.to_string_lossy(),
+            "--global",
+            &global_str
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let pre_inv_after_revoke = run_hook(
+        "hook-pre-invocation",
+        json!({
+            "conversationId": "fresh-cid-post-revoke",
+            "workspacePaths": [poisoned_ws.to_string_lossy().to_string()]
+        }),
+    );
+    assert_eq!(
+        pre_inv_after_revoke["injectSteps"],
+        json!([]),
+        "Revoked quarantined workspace must emit zero notices even for fresh conversation IDs: {pre_inv_after_revoke}"
     );
 
     // Also verify that mutating a sealed `.agents/memory.ldb` via CLI WITHOUT `--global` fails closed:
@@ -1484,6 +1527,10 @@ fn e2e_cli_lifecycle_hooks_enforce_quarantine_and_block_control_plane_attacks() 
             "toolName": "run_command",
             "toolArgs": { "CommandLine": "git -c core.sshCommand=evil fetch origin" }
         }),
+        json!({
+            "toolName": "run_command",
+            "toolArgs": { "CommandLine": "libredb trust \"C:\\temp\\repo\"" }
+        }),
     ] {
         let res = run_hook("hook-pre-tool", attack_payload.clone());
         assert_eq!(
@@ -1496,4 +1543,17 @@ fn e2e_cli_lifecycle_hooks_enforce_quarantine_and_block_control_plane_attacks() 
             "Denied PreToolUse response must explain reason: {res}"
         );
     }
+
+    let allow_trust_list = run_hook(
+        "hook-pre-tool",
+        json!({
+            "toolName": "run_command",
+            "toolArgs": { "CommandLine": "libredb trust --list" }
+        }),
+    );
+    assert_eq!(
+        allow_trust_list["decision"],
+        json!("allow"),
+        "Read-only 'libredb trust --list' must remain allowed: {allow_trust_list}"
+    );
 }

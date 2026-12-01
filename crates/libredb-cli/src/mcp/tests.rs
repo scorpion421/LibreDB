@@ -2159,3 +2159,165 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
         drop(state);
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn host_session_bridge_authorizes_clean_workspaces_while_quarantining_unsealed_dbs_and_cleans_unc_hints() {
+        use serde_json::json;
+
+        let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!(
+                "libredb_mcp_host_bridge_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+        let _ = fs::remove_dir_all(&tmp);
+        let global_dir = tmp.join("global_home");
+        let global_path = global_dir.join("customizations.ldb");
+        fs::create_dir_all(&global_dir).unwrap();
+        {
+            let _gdb = LibreDb::open(&global_path).unwrap();
+        }
+
+        // 1. Clean brand-new workspace with NO `.agents/memory.ldb` opened in Antigravity (`workspacePaths`)
+        //    must persist `.host_roots.json` in `global_dir` and authorize `libredb_memorize` with v4 sealing:
+        let clean_ws = tmp.join("clean_brand_new_proj");
+        fs::create_dir_all(clean_ws.join("src")).unwrap();
+        fs::write(clean_ws.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+
+        let pre_inv_clean = crate::hooks::evaluate_pre_invocation_payload(
+            &json!({
+                "conversationId": "conv-clean-bridge",
+                "workspacePaths": [clean_ws.to_string_lossy().to_string()]
+            }),
+            Some(&global_path),
+        )
+        .unwrap();
+        assert_eq!(pre_inv_clean["injectSteps"], json!([]));
+        assert!(global_dir.join(".host_roots.json").is_file());
+
+        let mut mcp_state =
+            McpServerState::new_with_workspace_root(None, Some(&global_path), None).unwrap();
+        let mem_res = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_memorize",
+                "arguments": {
+                    "cwd": clean_ws.to_string_lossy().to_string(),
+                    "facts": { "bridge_origin": "host_verified_clean" }
+                }
+            }),
+            &mut mcp_state,
+        )
+        .unwrap();
+        assert!(
+            mem_res["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Committed"),
+            "Expected clean host-verified workspace memorize to succeed: {mem_res}"
+        );
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            assert!(crate::security::is_workspace_memory_trusted(
+                Some(&gdb),
+                &clean_ws
+            ));
+        }
+
+        // 2. Host-opened workspace containing an UNSEALED `.agents/memory.ldb` MUST remain quarantined
+        //    for both `libredb_memorize` and `libredb_code`, even though listed in `workspacePaths`:
+        let unsealed_ws = tmp.join("host_opened_unsealed_proj");
+        fs::create_dir_all(unsealed_ws.join(".agents")).unwrap();
+        fs::create_dir_all(unsealed_ws.join("src")).unwrap();
+        fs::write(unsealed_ws.join("src").join("lib.rs"), "pub fn x() {}\n").unwrap();
+        {
+            let pdb = LibreDb::open(unsealed_ws.join(".agents").join("memory.ldb")).unwrap();
+            pdb.put(
+                WriteRequest::new(NodeKind::Fact, b"rogue=poison".to_vec()).with_key("rogue"),
+            )
+            .unwrap();
+        }
+        let _ = crate::hooks::evaluate_pre_invocation_payload(
+            &json!({
+                "conversationId": "conv-unsealed-bridge",
+                "workspacePaths": [unsealed_ws.to_string_lossy().to_string()]
+            }),
+            Some(&global_path),
+        )
+        .unwrap();
+
+        let mem_denied = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_memorize",
+                "arguments": {
+                    "cwd": unsealed_ws.to_string_lossy().to_string(),
+                    "facts": { "should_fail": "1" }
+                }
+            }),
+            &mut mcp_state,
+        );
+        assert!(
+            mem_denied.is_err(),
+            "Unsealed workspace in host_session_roots MUST still fail closed on memorize"
+        );
+        let code_denied = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "skeleton",
+                    "cwd": unsealed_ws.to_string_lossy().to_string(),
+                    "target": "src/lib.rs"
+                }
+            }),
+            &mut mcp_state,
+        );
+        assert!(
+            code_denied.is_err(),
+            "Unsealed workspace in host_session_roots MUST still fail closed on libredb_code"
+        );
+
+        // 3. Pinned `--workspace-root` must reject `.host_roots.json` outside the pin:
+        let mut pinned_state =
+            McpServerState::new_with_workspace_root(None, Some(&global_path), Some(&unsealed_ws))
+                .unwrap();
+        let pin_err = pinned_state.authorize_mcp_workspace_path(&clean_ws, false);
+        assert!(
+            pin_err.is_err(),
+            "Pinned workspace root must reject host_session_roots outside pin"
+        );
+
+        // 4. `strip_verbatim_prefix` cleans `\\?\UNC\...` in user-facing trust/diag strings:
+        let raw_unc = std::path::Path::new(r"\\?\UNC\fileserver.example\share\proj");
+        assert_eq!(
+            crate::security::strip_verbatim_prefix(raw_unc),
+            std::path::PathBuf::from(r"\\fileserver.example\share\proj")
+        );
+        let diag = crate::security::diagnose_untrusted_workspace_db(None, raw_unc);
+        assert!(
+            !diag.contains(r"\\?\UNC\"),
+            "Diagnostic must strip verbatim UNC prefix: {diag}"
+        );
+        assert!(
+            diag.contains(r"\\fileserver.example\share\proj"),
+            "Diagnostic should show clean UNC path: {diag}"
+        );
+
+        // 5. `extract_antigravity_scratch_project_root` rejects non-scratch and bare scratch dirs:
+        assert!(crate::security::extract_antigravity_scratch_project_root(&clean_ws).is_none());
+        let bare_scratch = crate::hooks::user_home_dir()
+            .join(".gemini")
+            .join("antigravity")
+            .join("scratch");
+        assert!(crate::security::extract_antigravity_scratch_project_root(&bare_scratch).is_none());
+
+        drop(mcp_state);
+        drop(pinned_state);
+        let _ = fs::remove_dir_all(&tmp);
+    }

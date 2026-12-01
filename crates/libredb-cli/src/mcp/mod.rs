@@ -18,7 +18,7 @@ mod tests;
 #[cfg(test)]
 pub use protocol::process_mcp_stream;
 pub(crate) use authz::infer_antigravity_transcript_path;
-pub(crate) use protocol::handle_rpc_method;
+pub(crate) use protocol::{handle_rpc_method, parse_file_uri_or_path};
 
 use crate::hooks::{default_global_ldb_path, open_global_ldb_checked};
 use authz::{default_libredb_home, validate_pinned_workspace_root, workspace_root_from_agents_ldb};
@@ -45,6 +45,8 @@ pub struct McpServerState {
     /// Workspace roots reported by the trusted MCP host client during `initialize` or updated
     /// dynamically via `notifications/roots/list_changed` -> `roots/list`. Never controllable by tool calls.
     pub(super) client_workspace_roots: Vec<PathBuf>,
+    /// Host-verified `workspacePaths` forwarded via authenticated local `PreInvocation` IPC.
+    pub(super) host_session_roots: Vec<PathBuf>,
     /// True if the MCP host client advertised `capabilities.roots` during `initialize`.
     pub(super) client_supports_roots: bool,
     /// True while a `notifications/roots/list_changed` (or post-`initialize`) `roots/list` query
@@ -220,6 +222,7 @@ impl McpServerState {
             global_db,
             pinned_workspace_root,
             client_workspace_roots: Vec::new(),
+            host_session_roots: Vec::new(),
             client_supports_roots: false,
             client_roots_refresh_pending: false,
             next_server_req_seq: 0,
@@ -257,6 +260,34 @@ impl McpServerState {
 
     pub(super) fn clear_ram_sessions_for_cache_key(&mut self, brain_key: &str) {
         self.ram_session_fallback.retain(|(bk, _), _| bk != brain_key);
+    }
+
+    /// Registers host-verified workspace roots from Antigravity `PreInvocation` (`workspacePaths`)
+    /// into live `McpServerState` while enforcing `pinned_workspace_root` containment.
+    pub(crate) fn register_host_session_roots(&mut self, roots: &[PathBuf]) {
+        for raw in roots {
+            let Some(canon) = crate::security::canonicalize_with_missing_tail(raw) else {
+                continue;
+            };
+            if !canon.is_dir()
+                || crate::security::is_forbidden_mcp_workspace_root(&canon)
+                || crate::security::is_private_brain_workspace(&canon)
+            {
+                continue;
+            }
+            if let Some(ref pin) = self.pinned_workspace_root {
+                if crate::security::check_mcp_workspace_containment(&canon, pin).is_some() {
+                    continue;
+                }
+            }
+            let norm = crate::security::normalize_workspace_key(&canon);
+            self.host_session_roots
+                .retain(|existing| crate::security::normalize_workspace_key(existing) != norm);
+            if self.host_session_roots.len() >= 64 {
+                self.host_session_roots.remove(0);
+            }
+            self.host_session_roots.push(canon);
+        }
     }
 
     pub(super) fn sync_global_db_or_purge(&mut self) -> Result<(), String> {

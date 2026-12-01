@@ -2465,6 +2465,7 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let explicit_db = cli
                 .path_value("--db")
                 .or_else(|| cli.positionals.first().map(PathBuf::from));
+            let mut source_note: Option<&'static str> = None;
             let db: Arc<LibreDb> = if let Some(ref db_p) = explicit_db {
                 open_cli_verified_readonly_db(cli.global_deref(), db_p)?
             } else {
@@ -2473,17 +2474,34 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     Some(gp) => Some(hooks::open_global_ldb(Some(gp))?),
                     None => hooks::open_global_ldb_checked(None)?,
                 };
-                resolve_default_cli_project_db(
-                    cli.global_deref(),
-                    glob_db.as_ref(),
-                    ws_dir_opt.as_deref(),
-                )?
+                if let Some(ldb_cand) = find_existing_cli_project_db(ws_dir_opt.as_deref()) {
+                    open_cli_verified_readonly_db(cli.global_deref(), &ldb_cand)?
+                } else if let Some(ref gdb) = glob_db {
+                    source_note = Some(
+                        "fallback: global customizations.ldb; no project .agents/memory.ldb found",
+                    );
+                    Arc::clone(gdb)
+                } else {
+                    source_note = Some(
+                        "ephemeral: no project .agents/memory.ldb or global customizations.ldb found",
+                    );
+                    open_cli_ephemeral_code_db(ws_dir_opt.as_deref())?
+                }
             };
             let st = db.stats()?;
             if cli.has_switch("--json") {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
+                let display_path = db
+                    .path()
+                    .map(security::strip_verbatim_prefix)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<in-memory>".to_owned());
                 println!("=== LibreDB Statistics ===");
+                match source_note {
+                    Some(note) => println!("  Database path:     {display_path} ({note})"),
+                    None => println!("  Database path:     {display_path}"),
+                }
                 println!("  File size:         {} bytes", st.file_bytes);
                 println!("  Commit sequence:   {}", st.commit_seq);
                 println!("  Compactions:       {}", st.compaction_count);
@@ -4573,9 +4591,26 @@ mod tests {
             "--cwd".to_owned(),
             ws_s,
             "--global".to_owned(),
+            gdb_s.clone(),
+        ])
+        .unwrap();
+
+        // 6. `status --cwd <clean_dir>` resolves cleanly and strips verbatim UNC prefixes.
+        let clean_no_agents = dir.join("clean_no_agents");
+        std::fs::create_dir_all(&clean_no_agents).unwrap();
+        assert!(find_existing_cli_project_db(Some(&clean_no_agents)).is_none());
+        run_with_args(&[
+            "status".to_owned(),
+            "--cwd".to_owned(),
+            clean_no_agents.to_string_lossy().into_owned(),
+            "--global".to_owned(),
             gdb_s,
         ])
         .unwrap();
+        assert_eq!(
+            security::strip_verbatim_prefix(Path::new(r"\\?\UNC\fileserver.example\home\proj")),
+            PathBuf::from(r"\\fileserver.example\home\proj")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
