@@ -122,6 +122,8 @@ pub struct MigrateReport {
     pub artifacts_copied: usize,
     pub relocated_from: Option<String>,
     pub legacy_brain_db_cleaned: bool,
+    #[serde(default)]
+    pub summary_written: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +181,7 @@ pub struct MigrateOptions {
     pub target_project: Option<PathBuf>,
     pub from_path: Option<PathBuf>,
     pub include_artifacts: bool,
+    pub summary: Option<String>,
     pub global_path: Option<PathBuf>,
 }
 
@@ -2071,6 +2074,33 @@ fn try_relocate_moved_workspace_seal(
     Ok(Some(old_display))
 }
 
+const MAX_MIGRATED_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn is_copyable_artifact_file(p: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MIGRATED_ARTIFACT_BYTES {
+        return false;
+    }
+    let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "html" | "htm" | "txt" | "pdf" | "json"
+    )
+}
+
+fn has_copyable_chat_artifacts(conv_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(conv_dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|ent| is_copyable_artifact_file(&ent.path()))
+}
+
 fn copy_chat_artifacts_to_project(conv_dir: &Path, target_ws: &Path, cid: &str) -> usize {
     let Ok(entries) = fs::read_dir(conv_dir) else {
         return 0;
@@ -2081,16 +2111,7 @@ fn copy_chat_artifacts_to_project(conv_dir: &Path, target_ws: &Path, cid: &str) 
     let mut copied = 0usize;
     for ent in entries.flatten() {
         let p = ent.path();
-        if !p.is_file() {
-            continue;
-        }
-        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        if !matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "md" | "html" | "htm" | "txt" | "pdf" | "json"
-        ) {
+        if !is_copyable_artifact_file(&p) {
             continue;
         }
         if copied == 0 && fs::create_dir_all(&dst_dir).is_err() {
@@ -2103,6 +2124,32 @@ fn copy_chat_artifacts_to_project(conv_dir: &Path, target_ws: &Path, cid: &str) 
         }
     }
     copied
+}
+
+fn write_migration_handoff_snapshot(
+    dst_db: &LibreDb,
+    cid_opt: Option<&str>,
+    summary: &str,
+) -> Result<bool, String> {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let cid_lbl = cid_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    let slug = sanitize_slug(cid_lbl);
+    let key = format!("handoff::migrated::{slug}");
+    let payload = format!("[Migrated Conversation Handoff | cid={cid_lbl}]\n{trimmed}");
+    dst_db
+        .put(
+            WriteRequest::new(NodeKind::Snapshot, payload.into_bytes())
+                .with_key(key)
+                .with_importance(210),
+        )
+        .map_err(|e| format!("Failed to write migrated handoff snapshot: {e}"))?;
+    Ok(true)
 }
 
 pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, String> {
@@ -2118,39 +2165,68 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
         .or_else(|| std::env::current_dir().ok())
         .ok_or_else(|| "Unable to resolve target project directory for migrate.".to_owned())?;
     let target_ws = crate::hooks::find_workspace_root(&raw_target).unwrap_or(raw_target);
+    let clean_target = strip_verbatim_prefix(&target_ws);
     if is_private_brain_workspace(&target_ws) {
         return Err(
             "Target for 'migrate' must be a real project workspace, not a private Antigravity brain directory."
                 .to_owned(),
         );
     }
+    if is_forbidden_mcp_workspace_root(&target_ws) {
+        return Err(format!(
+            "Refusing to migrate into forbidden root or control-plane directory '{}'.",
+            clean_target.display()
+        ));
+    }
+    let target_agents = target_ws.join(".agents");
+    let target_ldb_precheck = target_agents.join("memory.ldb");
+    for check_p in [&target_ws, &target_agents, &target_ldb_precheck] {
+        if fs::symlink_metadata(check_p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "Refusing to migrate into symlinked path '{}'.",
+                strip_verbatim_prefix(check_p).display()
+            ));
+        }
+    }
 
-    // Mode A: Single chat (--cid) -> Project merge.
-    if let Some(ref raw_cid) = opts.cid {
-        let cid = raw_cid.trim();
-        let mut sources = locate_chat_source_dbs(cid);
+    let cid_clean = opts
+        .cid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let summary_clean = opts
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Mode A: Single chat (--cid) or summary-only handoff (--move-to + --summary) -> Project merge.
+    if cid_clean.is_some()
+        || (opts.source.is_none() && opts.from_path.is_none() && summary_clean.is_some())
+    {
+        let mut sources = cid_clean.map(locate_chat_source_dbs).unwrap_or_default();
         if let Some(ref explicit_src) = opts.source {
             let f = resolve_single_project_backup_file(explicit_src)?;
             if !sources.contains(&f) {
                 sources.push(f);
             }
         }
-        if sources.is_empty() {
+        let has_artifacts = opts.include_artifacts
+            && cid_clean
+                .is_some_and(|c| has_copyable_chat_artifacts(&crate::hooks::resolve_brain_conv_dir(c)));
+        if sources.is_empty() && summary_clean.is_none() && !has_artifacts {
+            let cid_desc = cid_clean.unwrap_or("<none>");
             return Err(format!(
-                "No session database or backup found for chat '--cid {cid}'."
+                "No session database, backup, copyable artifacts, or '--summary' handoff text found for chat '--cid {cid_desc}'. Pass '--summary \"<handoff>\"' and/or '--include-artifacts' to migrate conversation context into '{}'.",
+                clean_target.display()
             ));
         }
-        fs::create_dir_all(target_ws.join(".agents")).map_err(|e| e.to_string())?;
-        let target_ldb = target_ws.join(".agents").join("memory.ldb");
         let _ws_lock = super::WorkspaceTrustLockGuard::acquire(&gdb, &target_ws)?;
-        if target_ldb.is_file()
-            && !is_workspace_memory_trusted(Some(&gdb), &target_ws)
-        {
-            return Err(format!(
-                "Target workspace '{}' exists on disk but is untrusted; verify it before migrating chat memory into it.",
-                target_ws.display()
-            ));
+        if !is_workspace_memory_trusted(Some(&gdb), &target_ws) {
+            return Err(diagnose_untrusted_workspace_db(Some(&gdb), &target_ws));
         }
+        fs::create_dir_all(&target_agents).map_err(|e| e.to_string())?;
+        let target_ldb = target_agents.join("memory.ldb");
 
         let dst_db = Arc::new(LibreDb::open(&target_ldb).map_err(|e| e.to_string())?);
         let mut nodes_merged = 0usize;
@@ -2158,8 +2234,7 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
         let mut skipped_older = 0usize;
         let mut used = Vec::new();
         let mut legacy_cleaned = false;
-        let conv_dir = crate::hooks::resolve_brain_conv_dir(cid);
-        let legacy_path = conv_dir.join(".agents").join("memory.ldb");
+        let mut summary_written = false;
 
         for src_p in sources {
             let sdb = LibreDb::open(&src_p).map_err(|e| e.to_string())?;
@@ -2170,7 +2245,7 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
             {
                 return Err(format!(
                     "Refusing to migrate external chat backup '{}': missing sys::backup_manifest (not exported via '/libredb backup').",
-                    src_p.display()
+                    strip_verbatim_prefix(&src_p).display()
                 ));
             }
             let (nodes, _) = collect_exported_nodes(
@@ -2183,23 +2258,38 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
             nodes_merged += nm;
             synapses_merged += sm;
             skipped_older += sk;
-            used.push(src_p.display().to_string());
+            used.push(strip_verbatim_prefix(&src_p).display().to_string());
         }
-        seal_workspace_memory_inner(&gdb, dst_db.as_ref(), &target_ws, false, None)?;
-        if legacy_path.is_file() {
-            if let Some(legacy_agents) = legacy_path.parent() {
-                let _ = fs::remove_dir_all(legacy_agents);
-                legacy_cleaned = true;
+        if let Some(summary_txt) = summary_clean {
+            if write_migration_handoff_snapshot(&dst_db, cid_clean, summary_txt)? {
+                nodes_merged += 1;
+                summary_written = true;
             }
         }
-        let artifacts_copied = if opts.include_artifacts {
-            copy_chat_artifacts_to_project(&conv_dir, &target_ws, cid)
+        seal_workspace_memory_inner(&gdb, dst_db.as_ref(), &target_ws, false, None)?;
+
+        let mut artifacts_copied = 0usize;
+        if let Some(cid) = cid_clean {
+            let conv_dir = crate::hooks::resolve_brain_conv_dir(cid);
+            let legacy_path = conv_dir.join(".agents").join("memory.ldb");
+            if legacy_path.is_file() {
+                if let Some(legacy_agents) = legacy_path.parent() {
+                    let _ = fs::remove_dir_all(legacy_agents);
+                    legacy_cleaned = true;
+                }
+            }
+            if opts.include_artifacts {
+                artifacts_copied = copy_chat_artifacts_to_project(&conv_dir, &target_ws, cid);
+            }
+        }
+        let mode = if cid_clean.is_some() {
+            "chat_to_project"
         } else {
-            0
+            "handoff_to_project"
         };
         return Ok(MigrateReport {
-            mode: "chat_to_project".to_owned(),
-            target_project: target_ws.display().to_string(),
+            mode: mode.to_owned(),
+            target_project: clean_target.display().to_string(),
             sources_used: used,
             nodes_merged,
             synapses_merged,
@@ -2207,6 +2297,7 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
             artifacts_copied,
             relocated_from: None,
             legacy_brain_db_cleaned: legacy_cleaned,
+            summary_written,
         });
     }
 
@@ -2223,22 +2314,20 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
         let is_backup = has_valid_portable_backup_manifest(&src_db, Some(BackupScope::Project))?.is_some();
         let is_trusted_local = src_arg.is_dir() && is_workspace_memory_trusted(Some(&gdb), src_arg);
         if !is_backup && !is_trusted_local {
+            let clean_src = strip_verbatim_prefix(&src_file);
             return Err(format!(
                 "Refusing to migrate '{}': source is neither a valid '/libredb backup' export nor a trusted workspace on this host. Export it first with '/libredb backup' or inspect read-only via '/libredb read \"{}\"'",
-                src_file.display(),
-                src_file.display()
+                clean_src.display(),
+                clean_src.display()
             ));
         }
 
-        fs::create_dir_all(target_ws.join(".agents")).map_err(|e| e.to_string())?;
-        let target_ldb = target_ws.join(".agents").join("memory.ldb");
         let _ws_lock = super::WorkspaceTrustLockGuard::acquire(&gdb, &target_ws)?;
-        if target_ldb.is_file() && !is_workspace_memory_trusted(Some(&gdb), &target_ws) {
-            return Err(format!(
-                "Target workspace '{}' exists on disk but failed trust verification.",
-                target_ws.display()
-            ));
+        if !is_workspace_memory_trusted(Some(&gdb), &target_ws) {
+            return Err(diagnose_untrusted_workspace_db(Some(&gdb), &target_ws));
         }
+        fs::create_dir_all(&target_agents).map_err(|e| e.to_string())?;
+        let target_ldb = target_agents.join("memory.ldb");
         let dst_db = Arc::new(LibreDb::open(&target_ldb).map_err(|e| e.to_string())?);
         let (nodes, _) = collect_exported_nodes(
             &src_db,
@@ -2246,28 +2335,46 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
             SecretTransform::EncryptPortablePlainToLocalVault,
             false,
         )?;
-        let (nodes_merged, synapses_merged, nodes_skipped_older) =
+        let (mut nodes_merged, synapses_merged, nodes_skipped_older) =
             merge_nodes_additive(&dst_db, nodes, false)?;
+        let mut summary_written = false;
+        if let Some(summary_txt) = summary_clean {
+            if write_migration_handoff_snapshot(&dst_db, cid_clean, summary_txt)? {
+                nodes_merged += 1;
+                summary_written = true;
+            }
+        }
         seal_workspace_memory_inner(&gdb, dst_db.as_ref(), &target_ws, false, None)?;
+        let artifacts_copied = if opts.include_artifacts {
+            if let Some(cid) = cid_clean {
+                let conv_dir = crate::hooks::resolve_brain_conv_dir(cid);
+                copy_chat_artifacts_to_project(&conv_dir, &target_ws, cid)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         return Ok(MigrateReport {
             mode: "additive_merge".to_owned(),
-            target_project: target_ws.display().to_string(),
-            sources_used: vec![src_file.display().to_string()],
+            target_project: clean_target.display().to_string(),
+            sources_used: vec![strip_verbatim_prefix(&src_file).display().to_string()],
             nodes_merged,
             synapses_merged,
             nodes_skipped_older,
-            artifacts_copied: 0,
+            artifacts_copied,
             relocated_from: None,
             legacy_brain_db_cleaned: false,
+            summary_written,
         });
     }
 
     // Mode C: Relocate moved/renamed workspace folder on same host.
-    let target_ldb = target_ws.join(".agents").join("memory.ldb");
+    let target_ldb = target_agents.join("memory.ldb");
     if !target_ldb.is_file() {
         return Err(format!(
-            "Nothing to migrate at '{}': pass '--cid <id>' or '<source_path>', or ensure '.agents/memory.ldb' exists in the moved folder.",
-            target_ws.display()
+            "Nothing to migrate at '{}': pass '--move-to <dir>', '--cid <id>', '--summary <text>', or '<source_path>', or ensure '.agents/memory.ldb' exists in the moved folder.",
+            clean_target.display()
         ));
     }
     let pdb = LibreDb::open(&target_ldb).map_err(|e| e.to_string())?;
@@ -2276,14 +2383,15 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
     {
         return Ok(MigrateReport {
             mode: "relocate_moved_workspace".to_owned(),
-            target_project: target_ws.display().to_string(),
-            sources_used: vec![target_ldb.display().to_string()],
+            target_project: clean_target.display().to_string(),
+            sources_used: vec![strip_verbatim_prefix(&target_ldb).display().to_string()],
             nodes_merged: 0,
             synapses_merged: 0,
             nodes_skipped_older: 0,
             artifacts_copied: 0,
             relocated_from: Some(old_path),
             legacy_brain_db_cleaned: false,
+            summary_written: false,
         });
     }
 
@@ -2292,21 +2400,23 @@ pub fn execute_migrate_command(opts: &MigrateOptions) -> Result<MigrateReport, S
         adopt_portable_backup_in_place(&gdb, &arc_pdb, &target_ws)?;
         return Ok(MigrateReport {
             mode: "adopt_portable_backup".to_owned(),
-            target_project: target_ws.display().to_string(),
-            sources_used: vec![target_ldb.display().to_string()],
+            target_project: clean_target.display().to_string(),
+            sources_used: vec![strip_verbatim_prefix(&target_ldb).display().to_string()],
             nodes_merged: 0,
             synapses_merged: 0,
             nodes_skipped_older: 0,
             artifacts_copied: 0,
             relocated_from: None,
             legacy_brain_db_cleaned: false,
+            summary_written: false,
         });
     }
 
+    let clean_ldb = strip_verbatim_prefix(&target_ldb);
     Err(format!(
         "Cannot migrate '{}': database was not sealed by this host's trust anchor and does not contain a valid '/libredb backup' manifest. Export properly via '/libredb backup', or inspect read-only at your own risk via '/libredb read \"{}\"'",
-        target_ldb.display(),
-        target_ldb.display()
+        clean_ldb.display(),
+        clean_ldb.display()
     ))
 }
 

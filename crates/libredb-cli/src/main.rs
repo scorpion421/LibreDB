@@ -244,7 +244,7 @@ Core Storage & Graph Commands:
 Backup, restore, migration & read-only inspection commands:
   libredb backup | backup-ldb [<dest_dir>] [--project <dir> | --cwd <dir>] [--cid <id>] [--instance] [--all] [--json] [--global <customizations.ldb>]
   libredb restore | restore-ldb <source_path> [--project <dir> | --cwd <dir>] [--instance] [--all] [--json] [--global <customizations.ldb>]
-  libredb migrate | migrate-ldb [<source_path>] [--cid <id>] [--project <dir> | --cwd <dir>] [--from-path <old_dir>] [--include-artifacts] [--json] [--global <customizations.ldb>]
+  libredb migrate | migrate-ldb [<source_path>] [--move-to <dir>] [--cid <id>] [--summary <text>] [--project <dir> | --cwd <dir>] [--from-path <old_dir>] [--include-artifacts] [--json] [--global <customizations.ldb>]
   libredb read | read-ldb <path_or_dir> [--query <substr>] [--show-secrets] [--json] [--global <customizations.ldb>]
 
 Plugin deployment & self-update commands:
@@ -2730,21 +2730,45 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "migrate" | "migrate-ldb" => {
             let cli = CliSpec::new(
                 "migrate",
-                "libredb migrate [<source_path>] [--cid <id>] [--project <dir> | --cwd <dir>] [--from-path <old_dir>] [--include-artifacts] [--json]",
+                "libredb migrate [<source_path>] [--move-to <dir>] [--cid <id>] [--summary <text>] [--project <dir> | --cwd <dir>] [--from-path <old_dir>] [--include-artifacts] [--json]",
             )
             .positionals(0, Some(1))
             .switches(&["--include-artifacts", "--json"])
-            .values(&["--cid", "--project", "--cwd", "--from-path"])
+            .values(&["--cid", "--project", "--cwd", "--move-to", "--from-path", "--summary"])
             .alias("--cwd", "--project")
             .allow_global()
             .parse(sub_args)?;
             let as_json = cli.has_switch("--json");
+            let move_to_opt = cli.path_value("--move-to");
+            let project_opt = cli.path_value("--project");
+            if let (Some(ref mt), Some(ref pr)) = (&move_to_opt, &project_opt) {
+                if security::normalize_workspace_key(mt) != security::normalize_workspace_key(pr) {
+                    return Err(
+                        "Cannot specify both '--move-to' and '--project'/'--cwd' with different paths."
+                            .into(),
+                    );
+                }
+            }
+            let target_project = move_to_opt.clone().or(project_opt);
+            let source = cli.positionals.first().map(PathBuf::from);
+            let from_path = cli.path_value("--from-path");
+            let cid = cli.value("--cid").map(str::to_owned).or_else(|| {
+                if move_to_opt.is_some() && from_path.is_none() {
+                    env::var("ANTIGRAVITY_CONVERSATION_ID")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            });
             let opts = security::MigrateOptions {
-                source: cli.positionals.first().map(PathBuf::from),
-                cid: cli.value("--cid").map(str::to_owned),
-                target_project: cli.path_value("--project"),
-                from_path: cli.path_value("--from-path"),
+                source,
+                cid,
+                target_project,
+                from_path,
                 include_artifacts: cli.has_switch("--include-artifacts"),
+                summary: cli.value("--summary").map(str::to_owned),
                 global_path: cli.global_path.clone(),
             };
             let rep = security::execute_migrate_command(&opts)?;
@@ -2756,11 +2780,12 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     rep.mode, rep.target_project
                 );
                 println!(
-                    "  nodes_merged={}, synapses_merged={}, skipped_older={}, artifacts_copied={}, legacy_cleaned={}",
+                    "  nodes_merged={}, synapses_merged={}, skipped_older={}, artifacts_copied={}, summary_written={}, legacy_cleaned={}",
                     rep.nodes_merged,
                     rep.synapses_merged,
                     rep.nodes_skipped_older,
                     rep.artifacts_copied,
+                    rep.summary_written,
                     rep.legacy_brain_db_cleaned
                 );
                 for src in &rep.sources_used {
@@ -4611,6 +4636,68 @@ mod tests {
             security::strip_verbatim_prefix(Path::new(r"\\?\UNC\fileserver.example\home\proj")),
             PathBuf::from(r"\\fileserver.example\home\proj")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_migrate_move_to_writes_handoff_and_rejects_conflicting_project_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "libredb_cli_migrate_move_to_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gdb_path = dir.join("customizations.ldb");
+        let target_a = dir.join("target_a");
+        let target_b = dir.join("target_b");
+        std::fs::create_dir_all(&target_a).unwrap();
+        std::fs::create_dir_all(&target_b).unwrap();
+        {
+            let _gdb = LibreDb::open(&gdb_path).unwrap();
+        }
+
+        let gdb_s = gdb_path.to_string_lossy().into_owned();
+        let ta_s = target_a.to_string_lossy().into_owned();
+        let tb_s = target_b.to_string_lossy().into_owned();
+
+        run_with_args(&[
+            "migrate".to_owned(),
+            "--move-to".to_owned(),
+            ta_s.clone(),
+            "--cid".to_owned(),
+            "conv-cli-move-42".to_owned(),
+            "--summary".to_owned(),
+            "Transferring architecture plan".to_owned(),
+            "--global".to_owned(),
+            gdb_s.clone(),
+        ])
+        .unwrap();
+
+        let gdb = LibreDb::open(&gdb_path).unwrap();
+        assert!(security::is_workspace_memory_trusted(Some(&gdb), &target_a));
+        let pdb = LibreDb::open(target_a.join(".agents").join("memory.ldb")).unwrap();
+        assert!(pdb
+            .get_by_key(NodeKind::Snapshot, "handoff::migrated::conv-cli-move-42")
+            .is_ok());
+        drop(pdb);
+        drop(gdb);
+
+        // Conflicting `--move-to` and `--project` must be rejected:
+        assert!(run_with_args(&[
+            "migrate".to_owned(),
+            "--move-to".to_owned(),
+            ta_s,
+            "--project".to_owned(),
+            tb_s,
+            "--summary".to_owned(),
+            "Conflict test".to_owned(),
+            "--global".to_owned(),
+            gdb_s,
+        ])
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

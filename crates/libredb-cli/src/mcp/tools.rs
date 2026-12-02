@@ -450,7 +450,17 @@ pub(super) fn dispatch_tool(
                         };
                     }
                     "migrate" => {
-                        let cand_ws = raw_cwd_arg
+                        let move_to_arg = args
+                            .get("move_to")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let summary_arg = args
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let cand_ws = move_to_arg
+                            .or(raw_cwd_arg)
                             .filter(|s| !s.trim().is_empty())
                             .map(PathBuf::from)
                             .or_else(|| state.pinned_workspace_root.clone())
@@ -493,12 +503,23 @@ pub(super) fn dispatch_tool(
                             .get("include_artifacts")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                        let effective_cid = cid_arg.map(str::to_owned).or_else(|| {
+                            if move_to_arg.is_some() && from_path.is_none() {
+                                std::env::var("ANTIGRAVITY_CONVERSATION_ID")
+                                    .ok()
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                            } else {
+                                None
+                            }
+                        });
                         let opts = crate::security::MigrateOptions {
                             source,
-                            cid: cid_arg.map(str::to_owned),
+                            cid: effective_cid,
                             target_project: Some(ws_root),
                             from_path,
                             include_artifacts,
+                            summary: summary_arg,
                             global_path: state.global_path.clone(),
                         };
                         let rep = crate::security::execute_migrate_command(&opts)?;
@@ -509,13 +530,14 @@ pub(super) fn dispatch_tool(
                             Ok(serde_json::to_string_pretty(&rep)?)
                         } else {
                             Ok(format!(
-                                "[OK] Migration ({}) completed for '{}' (nodes_merged={}, synapses_merged={}, skipped_older={}, artifacts_copied={}, legacy_cleaned={})",
+                                "[OK] Migration ({}) completed for '{}' (nodes_merged={}, synapses_merged={}, skipped_older={}, artifacts_copied={}, summary_written={}, legacy_cleaned={})",
                                 rep.mode,
                                 rep.target_project,
                                 rep.nodes_merged,
                                 rep.synapses_merged,
                                 rep.nodes_skipped_older,
                                 rep.artifacts_copied,
+                                rep.summary_written,
                                 rep.legacy_brain_db_cleaned
                             ))
                         };

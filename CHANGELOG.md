@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.8] - 2026-12-02
+
+### Added
+- **Ergonomic conversation-to-project migration (`libredb migrate --move-to <dir> [--summary <text>] [--include-artifacts]`, `MCP` `libredb_code`)**: Added `--move-to` (`move_to` in `MCP`) and `--summary` (`summary` in `MCP`) so users can transfer conversation memory, handoff summaries, and artifacts directly from a source conversation into a target project in one command. Automatically reads `ANTIGRAVITY_CONVERSATION_ID` when `--move-to` is used without `--cid`, and persists a `Snapshot` handoff capsule even when no prior chat database exists yet.
+
+### Fixed
+- **Zero Trust hardening and clean path reporting for `libredb migrate`**: Refused migrations targeting forbidden OS/control-plane roots, symlinked target paths, untrusted existing workspace databases, or explicitly revoked workspaces, while preserving strict server-side workspace authorization for `MCP` `move_to` calls and stripping raw Windows verbatim prefixes from migration output.
+
 ## [2.4.7] - 2026-12-01
 
 ### Added

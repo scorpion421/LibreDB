@@ -374,136 +374,137 @@ pub fn handle_rpc_method(
             Ok(json!({}))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({
-            "tools": [
-                {
-                    "name": "libredb_pulse",
-                    "description": "One-shot dual-layer recall (global + workspace .agents/memory.ldb) with Zero-Repeat Delta deduplication, proactive pitfall reflexes, and auto /compact epoch sync.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string", "description": "Concept, symbol, or task query" },
-                            "cwd": { "type": "string", "description": "Active workspace directory" },
-                            "cid": { "type": "string", "description": "Conversation ID for Zero-Repeat Delta & auto /compact sync" },
-                            "budget": { "type": "integer", "default": 600 },
-                            "error": { "type": "string", "description": "Optional error text to trigger pitfall reflexes" }
-                        },
-                        "required": ["query"]
-                    }
-                },
-                {
-                    "name": "libredb_code",
-                    "description": "Zero-bloat source code graph and database portability: 'skeleton' (-95% file map, supports single 'target' or batch 'files'), 'locate' (<0.5ms 1-line [Lstart-Lend] symbol lookup, supports single 'target' or batch 'symbols'), 'impact' (compact caller/callee blast radius + governing decisions, supports single 'target' or batch 'symbols'), 'fim' (surgical edit slice + callers + decisions, supports file 'target', file-less 'symbol'/'symbols', or batch 'slices'), 'grep' (symbol-annotated pure-Rust .gitignore-aware search with enclosing [kind name Lstart-Lend] contracts), 'index' (scan workspace), 'savings' (authorized workspace token-economy report), 'backup' (portable unencrypted export), 'restore' (integrity-verified local re-encryption and sealing), 'migrate' (chat/project merge or relocated folder recovery), or 'read' (own-risk read-only .ldb inspection).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": { "type": "string", "enum": ["skeleton", "locate", "impact", "fim", "grep", "index", "savings", "backup", "restore", "migrate", "read"] },
-                            "target": { "type": "string", "description": "File path, workspace directory, symbol query, pattern (for action='grep'), or target .ldb/folder (for action='read')" },
-                            "destination": { "type": "string", "description": "Destination folder for portable unencrypted export (for action='backup'; ask the user where to store it if omitted)" },
-                            "source": { "type": "string", "description": "Source backup folder or .ldb file (for action='restore' or action='migrate')" },
-                            "instance": { "type": "boolean", "description": "Export or restore global customizations and telemetry database (for action='backup' or action='restore')" },
-                            "all": { "type": "boolean", "description": "Export or restore all registered projects plus global instance database (for action='backup' or action='restore')" },
-                            "from_path": { "type": "string", "description": "Previous directory path when migrating a moved or renamed project on the same host (for action='migrate')" },
-                            "include_artifacts": { "type": "boolean", "description": "Copy chat brain artifacts into docs/migrated_<cid>/ during action='migrate'" },
-                            "query": { "type": "string", "description": "Optional substring filter for action='read'" },
-                            "show_secrets": { "type": "boolean", "description": "Reveal plaintext secret values during action='read' instead of [REDACTED]" },
-                            "files": { "type": "array", "items": { "type": "string" }, "description": "Optional batch of file paths for action='skeleton' (single fsync), or subpath filter for action='grep'" },
-                            "symbols": { "type": "array", "items": { "type": "string" }, "description": "Optional batch of symbol names/descriptors for action='locate', 'impact', or file/file-less action='fim' (max 64)" },
-                            "slices": {
-                                "type": "array",
-                                "description": "Optional batch of slice requests for action='fim' across one or multiple files (max 32)",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "target": { "type": "string" },
-                                        "symbol": { "type": "string" },
-                                        "line": { "type": "integer" },
-                                        "pad": { "type": "integer" }
-                                    },
-                                    "required": ["target"]
-                                }
-                            },
-                            "cwd": { "type": "string" },
-                            "subpath": { "type": "string", "description": "Optional relative directory or file restriction for action='grep'" },
-                            "cid": { "type": "string", "description": "Optional conversation ID for Zero-Repeat Skeleton deduplication or savings filtering" },
-                            "force": { "type": "boolean", "description": "Force full skeleton emission even if unchanged in session" },
-                            "symbol": { "type": "string", "description": "Symbol filter or file-less FIM target" },
-                            "line": { "type": "integer" },
-                            "pad": { "type": "integer", "default": 12 },
-                            "ignore_case": { "type": "boolean", "description": "Case-insensitive matching for action='grep'" },
-                            "fixed_strings": { "type": "boolean", "description": "Literal fixed-string matching for action='grep'" },
-                            "word_boundary": { "type": "boolean", "description": "Whole-word matching for action='grep'" },
-                            "context": { "type": "integer", "description": "Optional +/- context lines around matches for action='grep' (max 10)" },
-                            "max_matches": { "type": "integer", "description": "Maximum matches to return for action='grep' (default: 80)" },
-                            "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extension filter list for action='grep' (e.g. ['rs', 'toml'])" },
-                            "format": { "type": "string", "enum": ["compact", "json"], "description": "Output format for action='locate', 'impact', 'fim', 'grep', or 'savings' (default: 'compact')" },
-                            "days": { "type": "integer", "description": "Optional lookback window in days for action='savings' (0 = today, max 3660)" }
-                        },
-                        "required": ["action"]
-                    }
-                },
-                {
-                    "name": "libredb_memorize",
-                    "description": "Atomically persists workspace facts, decisions (auto-linked to code symbols), tasks, snapshots, handoffs, language-agnostic Hebbian bridges, or situational reflexes.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "cwd": { "type": "string" },
-                            "cid": { "type": "string" },
-                            "facts": { "type": "object" },
-                            "decisions": { "type": "object" },
-                            "tasks": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "key": { "type": "string" },
-                                        "title": { "type": "string" },
-                                        "status": { "type": "string" },
-                                        "priority": { "type": "string" }
-                                    },
-                                    "required": ["key", "title"]
-                                }
-                            },
-                            "snapshot": { "type": "string" },
-                            "learn_assoc": {
+        "tools/list" => {
+            let pulse_tool = json!({
+                "name": "libredb_pulse",
+                "description": "One-shot dual-layer recall (global + workspace .agents/memory.ldb) with Zero-Repeat Delta deduplication, proactive pitfall reflexes, and auto /compact epoch sync.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Concept, symbol, or task query" },
+                        "cwd": { "type": "string", "description": "Active workspace directory" },
+                        "cid": { "type": "string", "description": "Conversation ID for Zero-Repeat Delta & auto /compact sync" },
+                        "budget": { "type": "integer", "default": 600 },
+                        "error": { "type": "string", "description": "Optional error text to trigger pitfall reflexes" }
+                    },
+                    "required": ["query"]
+                }
+            });
+            let code_tool = json!({
+                "name": "libredb_code",
+                "description": "Zero-bloat source code graph and database portability: 'skeleton' (-95% file map, supports single 'target' or batch 'files'), 'locate' (<0.5ms 1-line [Lstart-Lend] symbol lookup, supports single 'target' or batch 'symbols'), 'impact' (compact caller/callee blast radius + governing decisions, supports single 'target' or batch 'symbols'), 'fim' (surgical edit slice + callers + decisions, supports file 'target', file-less 'symbol'/'symbols', or batch 'slices'), 'grep' (symbol-annotated pure-Rust .gitignore-aware search with enclosing [kind name Lstart-Lend] contracts), 'index' (scan workspace), 'savings' (authorized workspace token-economy report), 'backup' (portable unencrypted export), 'restore' (integrity-verified local re-encryption and sealing), 'migrate' (chat/project merge or relocated folder recovery), or 'read' (own-risk read-only .ldb inspection).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["skeleton", "locate", "impact", "fim", "grep", "index", "savings", "backup", "restore", "migrate", "read"] },
+                        "target": { "type": "string", "description": "File path, workspace directory, symbol query, pattern (for action='grep'), or target .ldb/folder (for action='read')" },
+                        "destination": { "type": "string", "description": "Destination folder for portable unencrypted export (for action='backup'; ask the user where to store it if omitted)" },
+                        "source": { "type": "string", "description": "Source backup folder or .ldb file (for action='restore' or action='migrate')" },
+                        "instance": { "type": "boolean", "description": "Export or restore global customizations and telemetry database (for action='backup' or action='restore')" },
+                        "all": { "type": "boolean", "description": "Export or restore all registered projects plus global instance database (for action='backup' or action='restore')" },
+                        "from_path": { "type": "string", "description": "Previous directory path when migrating a moved or renamed project on the same host (for action='migrate')" },
+                        "move_to": { "type": "string", "description": "Target project workspace directory when migrating conversation memory/artifacts into a project (for action='migrate'; must be server-authorized)" },
+                        "summary": { "type": "string", "description": "Optional handoff summary stored as a Snapshot capsule in the target project during action='migrate'" },
+                        "include_artifacts": { "type": "boolean", "description": "Copy chat brain artifacts into docs/migrated_<cid>/ during action='migrate'" },
+                        "query": { "type": "string", "description": "Optional substring filter for action='read'" },
+                        "show_secrets": { "type": "boolean", "description": "Reveal plaintext secret values during action='read' instead of [REDACTED]" },
+                        "files": { "type": "array", "items": { "type": "string" }, "description": "Optional batch of file paths for action='skeleton' (single fsync), or subpath filter for action='grep'" },
+                        "symbols": { "type": "array", "items": { "type": "string" }, "description": "Optional batch of symbol names/descriptors for action='locate', 'impact', or file/file-less action='fim' (max 64)" },
+                        "slices": {
+                            "type": "array",
+                            "description": "Optional batch of slice requests for action='fim' across one or multiple files (max 32)",
+                            "items": {
                                 "type": "object",
                                 "properties": {
-                                    "cue": { "type": "string" },
-                                    "target_ids": { "type": "array", "items": { "type": "integer" } }
-                                }
-                            },
-                            "learn_reflex": {
-                                "type": "object",
-                                "properties": {
-                                    "id": { "type": "string" },
-                                    "directive": { "type": "string" },
-                                    "stack": { "type": "array", "items": { "type": "string" } },
-                                    "action": { "type": "array", "items": { "type": "string" } },
-                                    "env": { "type": "array", "items": { "type": "string" } },
-                                    "anchors": { "type": "array", "items": { "type": "string" } },
-                                    "context_tags": { "type": "array", "items": { "type": "string" } },
-                                    "supersedes": { "type": "array", "items": { "type": "string" } },
-                                    "base_utility": { "type": "number" },
-                                    "outcome": { "type": "string", "enum": ["pass", "fail"] }
-                                }
-                            },
-                            "learn_error": {
-                                "type": "object",
-                                "properties": {
-                                    "error_text": { "type": "string" },
-                                    "fix_directive": { "type": "string" },
-                                    "action_hint": { "type": "string" },
-                                    "symbols": { "type": "array", "items": { "type": "string" } },
-                                    "supersedes": { "type": "array", "items": { "type": "string" } }
+                                    "target": { "type": "string" },
+                                    "symbol": { "type": "string" },
+                                    "line": { "type": "integer" },
+                                    "pad": { "type": "integer" }
                                 },
-                                "required": ["error_text", "fix_directive"]
+                                "required": ["target"]
                             }
+                        },
+                        "cwd": { "type": "string" },
+                        "subpath": { "type": "string", "description": "Optional relative directory or file restriction for action='grep'" },
+                        "cid": { "type": "string", "description": "Optional conversation ID for Zero-Repeat Skeleton deduplication or savings filtering" },
+                        "force": { "type": "boolean", "description": "Force full skeleton emission even if unchanged in session" },
+                        "symbol": { "type": "string", "description": "Symbol filter or file-less FIM target" },
+                        "line": { "type": "integer" },
+                        "pad": { "type": "integer", "default": 12 },
+                        "ignore_case": { "type": "boolean", "description": "Case-insensitive matching for action='grep'" },
+                        "fixed_strings": { "type": "boolean", "description": "Literal fixed-string matching for action='grep'" },
+                        "word_boundary": { "type": "boolean", "description": "Whole-word matching for action='grep'" },
+                        "context": { "type": "integer", "description": "Optional +/- context lines around matches for action='grep' (max 10)" },
+                        "max_matches": { "type": "integer", "description": "Maximum matches to return for action='grep' (default: 80)" },
+                        "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extension filter list for action='grep' (e.g. ['rs', 'toml'])" },
+                        "format": { "type": "string", "enum": ["compact", "json"], "description": "Output format for action='locate', 'impact', 'fim', 'grep', or 'savings' (default: 'compact')" },
+                        "days": { "type": "integer", "description": "Optional lookback window in days for action='savings' (0 = today, max 3660)" }
+                    },
+                    "required": ["action"]
+                }
+            });
+            let memorize_tool = json!({
+                "name": "libredb_memorize",
+                "description": "Atomically persists workspace facts, decisions (auto-linked to code symbols), tasks, snapshots, handoffs, language-agnostic Hebbian bridges, or situational reflexes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cwd": { "type": "string" },
+                        "cid": { "type": "string" },
+                        "facts": { "type": "object" },
+                        "decisions": { "type": "object" },
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": { "type": "string" },
+                                    "title": { "type": "string" },
+                                    "status": { "type": "string" },
+                                    "priority": { "type": "string" }
+                                },
+                                "required": ["key", "title"]
+                            }
+                        },
+                        "snapshot": { "type": "string" },
+                        "learn_assoc": {
+                            "type": "object",
+                            "properties": {
+                                "cue": { "type": "string" },
+                                "target_ids": { "type": "array", "items": { "type": "integer" } }
+                            }
+                        },
+                        "learn_reflex": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "directive": { "type": "string" },
+                                "stack": { "type": "array", "items": { "type": "string" } },
+                                "action": { "type": "array", "items": { "type": "string" } },
+                                "env": { "type": "array", "items": { "type": "string" } },
+                                "anchors": { "type": "array", "items": { "type": "string" } },
+                                "context_tags": { "type": "array", "items": { "type": "string" } },
+                                "supersedes": { "type": "array", "items": { "type": "string" } },
+                                "base_utility": { "type": "number" },
+                                "outcome": { "type": "string", "enum": ["pass", "fail"] }
+                            }
+                        },
+                        "learn_error": {
+                            "type": "object",
+                            "properties": {
+                                "error_text": { "type": "string" },
+                                "fix_directive": { "type": "string" },
+                                "action_hint": { "type": "string" },
+                                "symbols": { "type": "array", "items": { "type": "string" } },
+                                "supersedes": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["error_text", "fix_directive"]
                         }
                     }
                 }
-            ]
-        })),
+            });
+            Ok(json!({ "tools": [pulse_tool, code_tool, memorize_tool] }))
+        }
         "tools/call" => {
             let tool_name = params
                 .get("name")

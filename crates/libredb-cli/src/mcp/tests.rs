@@ -2321,3 +2321,92 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
         drop(pinned_state);
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn mcp_migrate_move_to_enforces_workspace_authorization_and_persists_summary() {
+        use serde_json::json;
+
+        let tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!(
+                "libredb_mcp_migrate_move_to_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+        let _ = fs::remove_dir_all(&tmp);
+        let global_dir = tmp.join("global_home");
+        let global_path = global_dir.join("customizations.ldb");
+        let auth_ws = tmp.join("authorized_target");
+        let unauth_ws = tmp.join("unauthorized_target");
+        fs::create_dir_all(&global_dir).unwrap();
+        fs::create_dir_all(&auth_ws).unwrap();
+        fs::create_dir_all(&unauth_ws).unwrap();
+        {
+            let _gdb = LibreDb::open(&global_path).unwrap();
+        }
+
+        // Register `auth_ws` via host-verified `workspacePaths` while leaving `unauth_ws` unauthorized:
+        let _ = crate::hooks::evaluate_pre_invocation_payload(
+            &json!({
+                "conversationId": "conv-mcp-move",
+                "workspacePaths": [auth_ws.to_string_lossy().to_string()]
+            }),
+            Some(&global_path),
+        )
+        .unwrap();
+
+        let mut state =
+            McpServerState::new_with_workspace_root(None, Some(&global_path), None).unwrap();
+
+        let ok_res = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "migrate",
+                    "move_to": auth_ws.to_string_lossy().to_string(),
+                    "cid": "conv-mcp-move",
+                    "summary": "Handoff from source conversation"
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let ok_txt = ok_res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            ok_txt.contains("summary_written=true"),
+            "Expected MCP migrate move_to summary success, got: {ok_txt}"
+        );
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            assert!(crate::security::is_workspace_memory_trusted(
+                Some(&gdb),
+                &auth_ws
+            ));
+        }
+
+        let err_res = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "migrate",
+                    "move_to": unauth_ws.to_string_lossy().to_string(),
+                    "cid": "conv-mcp-move",
+                    "summary": "Unauthorized attempt"
+                }
+            }),
+            &mut state,
+        );
+        assert!(
+            err_res.is_err(),
+            "MCP migrate move_to MUST fail closed on unauthorized workspace"
+        );
+
+        drop(state);
+        let _ = fs::remove_dir_all(&tmp);
+    }

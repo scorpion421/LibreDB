@@ -2075,6 +2075,7 @@ use libredb_core::EdgeKind;
             target_project: Some(ws_new.clone()),
             from_path: Some(ws_old.clone()),
             include_artifacts: false,
+            summary: None,
             global_path: Some(global_path.clone()),
         })
         .unwrap();
@@ -2121,6 +2122,7 @@ use libredb_core::EdgeKind;
             target_project: Some(ws_new.clone()),
             from_path: None,
             include_artifacts: false,
+            summary: None,
             global_path: Some(global_path.clone()),
         })
         .unwrap();
@@ -2356,6 +2358,7 @@ use libredb_core::EdgeKind;
             target_project: Some(ws_b.clone()),
             from_path: None,
             include_artifacts: false,
+            summary: None,
             global_path: Some(global_path.clone()),
         })
         .unwrap();
@@ -2390,6 +2393,7 @@ use libredb_core::EdgeKind;
             target_project: Some(ws_b.clone()),
             from_path: None,
             include_artifacts: false,
+            summary: None,
             global_path: Some(global_path.clone()),
         })
         .unwrap();
@@ -2466,6 +2470,158 @@ use libredb_core::EdgeKind;
                     "Expected Zone.Identifier diagnostic, got: {diag}"
                 );
             }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migrate_move_to_supports_summary_handoff_without_chat_ldb_and_blocks_untrusted_or_revoked_targets() {
+        let tmp = temp_test_dir("migrate_move_to_summary");
+        let global_path = tmp.join("customizations.ldb");
+        let target_chat = tmp.join("target_chat_handoff");
+        let target_manual = tmp.join("target_manual_handoff");
+        let target_untrusted = tmp.join("target_untrusted");
+        let target_revoked = tmp.join("target_revoked");
+        let src_trusted = tmp.join("src_trusted");
+        let target_merge = tmp.join("target_merge");
+
+        fs::create_dir_all(&target_chat).unwrap();
+        fs::create_dir_all(&target_manual).unwrap();
+        fs::create_dir_all(target_untrusted.join(".agents")).unwrap();
+        fs::create_dir_all(&target_revoked).unwrap();
+        fs::create_dir_all(src_trusted.join(".agents")).unwrap();
+        fs::create_dir_all(&target_merge).unwrap();
+
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            let _ = super::vault::ensure_trust_anchor_secret(&gdb).unwrap();
+
+            // Untrusted existing target DB (unsealed):
+            let untrusted_pdb =
+                LibreDb::open(target_untrusted.join(".agents").join("memory.ldb")).unwrap();
+            untrusted_pdb
+                .put(WriteRequest::new(NodeKind::Fact, b"untrusted=1".to_vec()).with_key("k"))
+                .unwrap();
+
+            // Explicitly revoked target:
+            revoke_workspace_trust(&gdb, &target_revoked).unwrap();
+
+            // Trusted source workspace for Mode B + summary:
+            let src_pdb = LibreDb::open(src_trusted.join(".agents").join("memory.ldb")).unwrap();
+            src_pdb
+                .put(WriteRequest::new(NodeKind::Fact, b"src_fact=alpha".to_vec()).with_key("src_f"))
+                .unwrap();
+            seal_workspace_memory(&gdb, &src_pdb, &src_trusted).unwrap();
+        }
+
+        // 1. Mode A with cid + summary and NO existing chat .ldb succeeds and v4-seals target:
+        let rep1 = execute_migrate_command(&MigrateOptions {
+            source: None,
+            cid: Some("conv-clean-handoff-01".to_owned()),
+            target_project: Some(target_chat.clone()),
+            from_path: None,
+            include_artifacts: false,
+            summary: Some("Carry over architecture decisions into target project.".to_owned()),
+            global_path: Some(global_path.clone()),
+        })
+        .unwrap();
+        assert_eq!(rep1.mode, "chat_to_project");
+        assert!(rep1.summary_written);
+        assert_eq!(rep1.nodes_merged, 1);
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            assert!(is_workspace_memory_trusted(Some(&gdb), &target_chat));
+            let pdb = LibreDb::open(target_chat.join(".agents").join("memory.ldb")).unwrap();
+            let snap = pdb
+                .get_by_key(NodeKind::Snapshot, "handoff::migrated::conv-clean-handoff-01")
+                .unwrap();
+            let txt = String::from_utf8_lossy(&snap.payload);
+            assert!(txt.contains("Carry over architecture decisions"));
+        }
+
+        // 2. Mode A without cid (summary-only handoff_to_project) succeeds and v4-seals target:
+        let rep2 = execute_migrate_command(&MigrateOptions {
+            source: None,
+            cid: None,
+            target_project: Some(target_manual.clone()),
+            from_path: None,
+            include_artifacts: false,
+            summary: Some("Manual project bootstrap handoff.".to_owned()),
+            global_path: Some(global_path.clone()),
+        })
+        .unwrap();
+        assert_eq!(rep2.mode, "handoff_to_project");
+        assert!(rep2.summary_written);
+        assert_eq!(rep2.nodes_merged, 1);
+
+        // 3. Untrusted existing target DB MUST fail closed:
+        assert!(
+            execute_migrate_command(&MigrateOptions {
+                source: None,
+                cid: Some("conv-clean-handoff-01".to_owned()),
+                target_project: Some(target_untrusted.clone()),
+                from_path: None,
+                include_artifacts: false,
+                summary: Some("Should fail on untrusted target".to_owned()),
+                global_path: Some(global_path.clone()),
+            })
+            .is_err(),
+            "Migrating into an untrusted existing .agents/memory.ldb must fail closed"
+        );
+
+        // 4. Explicitly revoked target MUST fail closed:
+        assert!(
+            execute_migrate_command(&MigrateOptions {
+                source: None,
+                cid: Some("conv-clean-handoff-01".to_owned()),
+                target_project: Some(target_revoked.clone()),
+                from_path: None,
+                include_artifacts: false,
+                summary: Some("Should fail on revoked target".to_owned()),
+                global_path: Some(global_path.clone()),
+            })
+            .is_err(),
+            "Migrating into a revoked workspace must fail closed"
+        );
+
+        // 5. Forbidden root (user home) MUST fail closed:
+        assert!(
+            execute_migrate_command(&MigrateOptions {
+                source: None,
+                cid: Some("conv-clean-handoff-01".to_owned()),
+                target_project: Some(crate::hooks::user_home_dir()),
+                from_path: None,
+                include_artifacts: false,
+                summary: Some("Should fail on home dir".to_owned()),
+                global_path: Some(global_path.clone()),
+            })
+            .is_err(),
+            "Migrating into user home directory must fail closed"
+        );
+
+        // 6. Mode B (trusted source workspace + summary) merges nodes AND writes handoff snapshot:
+        let rep_b = execute_migrate_command(&MigrateOptions {
+            source: Some(src_trusted.clone()),
+            cid: None,
+            target_project: Some(target_merge.clone()),
+            from_path: None,
+            include_artifacts: false,
+            summary: Some("Merged from scratch workspace".to_owned()),
+            global_path: Some(global_path.clone()),
+        })
+        .unwrap();
+        assert_eq!(rep_b.mode, "additive_merge");
+        assert!(rep_b.summary_written);
+        assert!(rep_b.nodes_merged >= 2);
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            assert!(is_workspace_memory_trusted(Some(&gdb), &target_merge));
+            let pdb = LibreDb::open(target_merge.join(".agents").join("memory.ldb")).unwrap();
+            assert!(pdb.get_by_key(NodeKind::Fact, "src_f").is_ok());
+            assert!(pdb
+                .get_by_key(NodeKind::Snapshot, "handoff::migrated::manual")
+                .is_ok());
         }
 
         let _ = fs::remove_dir_all(&tmp);
