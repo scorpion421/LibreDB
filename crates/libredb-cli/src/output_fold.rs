@@ -151,14 +151,20 @@ fn is_redacted_diff_path(ws_root: &Path, rel_path: &str, protected_paths: &[Stri
     crate::security::check_mcp_read_path_policy(&abs, protected_paths).is_some()
 }
 
-fn read_bounded_pipe<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+fn read_bounded_pipe<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut limited = (&mut reader).take((cap + 1) as u64);
     let _ = limited.read_to_end(&mut buf);
-    if buf.len() > cap {
+    let truncated = if buf.len() > cap {
         buf.truncate(cap);
-    }
-    buf
+        // Drain remaining output so the child never receives SIGPIPE / ERROR_BROKEN_PIPE
+        // while keeping heap usage strictly bounded at `cap`.
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        true
+    } else {
+        false
+    };
+    (buf, truncated)
 }
 
 fn parse_hunk_range(part: &str) -> Option<(u32, u32)> {
@@ -191,19 +197,139 @@ fn parse_diff_git_header_path(line: &str) -> Option<String> {
         .map(|s| s.trim_start_matches("b/").trim_matches('"').to_owned())
 }
 
-fn annotate_file_hunks_with_symbols(ws_root: &Path, file: &mut DiffFileSummary) {
-    if file.redacted || file.binary || file.lockfile_omitted || file.hunks.is_empty() {
+enum DiffTargetSource {
+    WorkingTree,
+    GitIndex,
+    GitRev(String),
+}
+
+fn resolve_diff_target_source(staged: bool, validated_ref: Option<&str>) -> DiffTargetSource {
+    if let Some(r) = validated_ref {
+        if let Some((_, rhs)) = r.split_once("...") {
+            let rev = if rhs.is_empty() { "HEAD" } else { rhs };
+            return DiffTargetSource::GitRev(rev.to_owned());
+        }
+        if let Some((_, rhs)) = r.split_once("..") {
+            let rev = if rhs.is_empty() { "HEAD" } else { rhs };
+            return DiffTargetSource::GitRev(rev.to_owned());
+        }
+        if staged {
+            return DiffTargetSource::GitIndex;
+        }
+        return DiffTargetSource::WorkingTree;
+    }
+    if staged {
+        DiffTargetSource::GitIndex
+    } else {
+        DiffTargetSource::WorkingTree
+    }
+}
+
+fn read_diff_target_bytes(
+    ws_root: &Path,
+    rel_path: &str,
+    src: &DiffTargetSource,
+) -> Option<Vec<u8>> {
+    let norm_rel = rel_path.replace('\\', "/");
+    if norm_rel.is_empty() || norm_rel.starts_with('-') {
+        return None;
+    }
+    match src {
+        DiffTargetSource::WorkingTree => {
+            let abs = ws_root.join(rel_path);
+            let meta = std::fs::symlink_metadata(&abs).ok()?;
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.len() > MAX_SYMBOL_ANNOTATION_FILE_BYTES
+            {
+                return None;
+            }
+            read_bounded_source_file(&abs).ok()
+        }
+        DiffTargetSource::GitIndex | DiffTargetSource::GitRev(_) => {
+            let spec = match src {
+                DiffTargetSource::GitIndex => format!(":{norm_rel}"),
+                DiffTargetSource::GitRev(rev) => format!("{rev}:{norm_rel}"),
+                DiffTargetSource::WorkingTree => unreachable!(),
+            };
+            let mut child = Command::new("git")
+                .arg("-C")
+                .arg(ws_root)
+                .args(["-c", "core.fsmonitor=false", "show", &spec])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .ok()?;
+            let stdout_pipe = child.stdout.take()?;
+            let stderr_pipe = child.stderr.take()?;
+            let out_handle = std::thread::spawn(move || {
+                read_bounded_pipe(stdout_pipe, MAX_SYMBOL_ANNOTATION_FILE_BYTES as usize)
+            });
+            let err_handle =
+                std::thread::spawn(move || read_bounded_pipe(stderr_pipe, 16 * 1024));
+            let status = child.wait().ok()?;
+            let (bytes, truncated) = out_handle.join().ok()?;
+            let _ = err_handle.join();
+            if status.success() && !truncated && !bytes.is_empty() {
+                Some(bytes)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn hunk_changed_new_line_range(hunk: &DiffHunkSummary) -> (usize, usize) {
+    let mut cur_new = hunk.new_start.max(1) as usize;
+    let mut min_changed: Option<usize> = None;
+    let mut max_changed: Option<usize> = None;
+    for dl in &hunk.lines {
+        if dl.starts_with(' ') {
+            cur_new = cur_new.saturating_add(1);
+        } else if dl.starts_with('+') {
+            min_changed = Some(min_changed.map_or(cur_new, |m| m.min(cur_new)));
+            max_changed = Some(max_changed.map_or(cur_new, |m| m.max(cur_new)));
+            cur_new = cur_new.saturating_add(1);
+        } else if dl.starts_with('-') {
+            min_changed = Some(min_changed.map_or(cur_new, |m| m.min(cur_new)));
+            max_changed = Some(max_changed.map_or(cur_new, |m| m.max(cur_new)));
+        }
+    }
+    if let (Some(a), Some(b)) = (min_changed, max_changed) {
+        (a, b)
+    } else {
+        let start = hunk.new_start.max(1) as usize;
+        let end = start.saturating_add(hunk.new_count.saturating_sub(1) as usize);
+        (start, end)
+    }
+}
+
+fn push_touched_symbol_bounded(touched: &mut Vec<String>, extra_count: &mut usize, name: &str) {
+    const MAX_FILE_TOUCHED_SYMS: usize = 6;
+    if touched.iter().any(|s| s == name) {
         return;
     }
-    let abs = ws_root.join(&file.path);
-    let Ok(meta) = std::fs::symlink_metadata(&abs) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SYMBOL_ANNOTATION_FILE_BYTES
+    if touched.len() < MAX_FILE_TOUCHED_SYMS {
+        touched.push(name.to_owned());
+    } else {
+        *extra_count += 1;
+    }
+}
+
+fn annotate_file_hunks_with_symbols(
+    ws_root: &Path,
+    file: &mut DiffFileSummary,
+    target_src: &DiffTargetSource,
+) {
+    if file.redacted
+        || file.binary
+        || file.lockfile_omitted
+        || file.status == "D"
+        || file.hunks.is_empty()
     {
         return;
     }
-    let Ok(bytes) = read_bounded_source_file(&abs) else {
+    let Some(bytes) = read_diff_target_bytes(ws_root, &file.path, target_src) else {
         return;
     };
     let skel = FileSkeleton::extract_from_bytes(&file.path, &bytes);
@@ -211,27 +337,87 @@ fn annotate_file_hunks_with_symbols(ws_root: &Path, file: &mut DiffFileSummary) 
         return;
     }
 
-    for hunk in &mut file.hunks {
-        let hunk_start = hunk.new_start.max(1) as usize;
-        let hunk_end = hunk_start.saturating_add(hunk.new_count.saturating_sub(1) as usize);
-        let mut best: Option<(usize, &libredb_cognitive::SymbolContract)> = None;
+    let mut extra_touched = 0usize;
+    if file.status == "A" {
+        let mut unique_names: Vec<String> = Vec::new();
         for sym in &skel.symbols {
-            if sym.start_line <= hunk_end && sym.end_line >= hunk_start {
+            if !unique_names.iter().any(|s| s == &sym.name) {
+                unique_names.push(sym.name.clone());
+            }
+        }
+        let total_syms = skel.symbols.len();
+        let total_lines = skel.total_lines;
+        let single_hunk = file.hunks.len() == 1;
+        for hunk in &mut file.hunks {
+            if single_hunk || (hunk.new_count as usize) >= total_lines.saturating_sub(2).max(1) {
+                hunk.symbol = Some(format!("[new file: {total_syms} symbols]"));
+            }
+        }
+        for name in &unique_names {
+            push_touched_symbol_bounded(&mut file.symbols_touched, &mut extra_touched, name);
+        }
+        if extra_touched > 0 {
+            file.symbols_touched.push(format!("+{extra_touched} more"));
+        }
+        return;
+    }
+
+    for hunk in &mut file.hunks {
+        let (changed_start, changed_end) = hunk_changed_new_line_range(hunk);
+
+        // Pass 1: strictly enclosing symbol covering every changed line in the hunk
+        let mut enclosing_best: Option<(usize, &libredb_cognitive::SymbolContract)> = None;
+        for sym in &skel.symbols {
+            if sym.start_line <= changed_start && sym.end_line >= changed_end {
                 let span = sym.end_line.saturating_sub(sym.start_line);
-                if best.is_none_or(|(best_span, _)| span < best_span) {
-                    best = Some((span, sym));
+                if enclosing_best.is_none_or(|(best_span, _)| span < best_span) {
+                    enclosing_best = Some((span, sym));
                 }
             }
         }
-        if let Some((_, sym)) = best {
+        if let Some((_, sym)) = enclosing_best {
             hunk.symbol = Some(format!(
                 "[{} {} L{}-L{}]",
                 sym.kind, sym.name, sym.start_line, sym.end_line
             ));
-            if !file.symbols_touched.iter().any(|s| s == &sym.name) {
-                file.symbols_touched.push(sym.name.clone());
+            push_touched_symbol_bounded(&mut file.symbols_touched, &mut extra_touched, &sym.name);
+            continue;
+        }
+
+        // Pass 2: hunk spans multiple symbols or extends past one symbol boundary
+        let mut overlapping: Vec<&libredb_cognitive::SymbolContract> = Vec::new();
+        let mut seen_names: Vec<String> = Vec::new();
+        for sym in &skel.symbols {
+            if sym.start_line <= changed_end && sym.end_line >= changed_start {
+                if !seen_names.iter().any(|s| s == &sym.name) {
+                    seen_names.push(sym.name.clone());
+                    overlapping.push(sym);
+                }
             }
         }
+        if overlapping.len() == 1 {
+            let sym = overlapping[0];
+            hunk.symbol = Some(format!(
+                "[{} {} L{}-L{}]",
+                sym.kind, sym.name, sym.start_line, sym.end_line
+            ));
+            push_touched_symbol_bounded(&mut file.symbols_touched, &mut extra_touched, &sym.name);
+        } else if overlapping.len() >= 2 {
+            let n = overlapping.len();
+            let preview = if n <= 3 {
+                seen_names.join(", ")
+            } else {
+                format!("{}, +{} more", seen_names[..3].join(", "), n - 3)
+            };
+            hunk.symbol = Some(format!("[{n} syms: {preview}]"));
+            for name in &seen_names {
+                push_touched_symbol_bounded(&mut file.symbols_touched, &mut extra_touched, name);
+            }
+        }
+    }
+
+    if extra_touched > 0 {
+        file.symbols_touched.push(format!("+{extra_touched} more"));
     }
 }
 
@@ -313,8 +499,8 @@ pub fn compute_compact_git_diff(
     let status = child
         .wait()
         .map_err(|e| format!("Failed waiting for git diff: {e}"))?;
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let (stdout_bytes, out_truncated) = out_handle.join().unwrap_or_default();
+    let (stderr_bytes, _) = err_handle.join().unwrap_or_default();
 
     if !status.success() {
         let err_txt = String::from_utf8_lossy(&stderr_bytes);
@@ -496,8 +682,9 @@ pub fn compute_compact_git_diff(
     flush_file(&mut cur_file, &mut cur_hunk, &mut files);
 
     if opts.include_symbols {
+        let target_src = resolve_diff_target_source(opts.staged, validated_ref.as_deref());
         for f in &mut files {
-            annotate_file_hunks_with_symbols(ws_root, f);
+            annotate_file_hunks_with_symbols(ws_root, f, &target_src);
         }
     }
 
@@ -517,7 +704,7 @@ pub fn compute_compact_git_diff(
             total_body_lines += 1 + h.lines.len();
         }
     }
-    let truncated = total_body_lines > cap;
+    let truncated = total_body_lines > cap || out_truncated;
     let omitted_lines = total_body_lines.saturating_sub(cap);
 
     Ok(CompactDiffReport {
@@ -543,9 +730,19 @@ pub fn format_diff_report_compact(rep: &CompactDiffReport, max_lines: usize) -> 
     }
 
     let mut body_lines: Vec<String> = Vec::new();
-    let mut omitted = 0usize;
+    let mut omitted_files = 0usize;
+    let mut omitted_lines = 0usize;
 
     for f in &rep.files {
+        if body_lines.len() >= cap {
+            omitted_files += 1;
+            omitted_lines += f
+                .hunks
+                .iter()
+                .map(|h| 1 + h.lines.len())
+                .sum::<usize>();
+            continue;
+        }
         let header = if f.redacted {
             format!("[REDACTED] {} [REDACTED sensitive file]", f.path)
         } else if f.binary {
@@ -570,6 +767,10 @@ pub fn format_diff_report_compact(rep: &CompactDiffReport, max_lines: usize) -> 
         body_lines.push(header);
 
         for h in &f.hunks {
+            if body_lines.len() >= cap {
+                omitted_lines += 1 + h.lines.len();
+                continue;
+            }
             let sym_suffix = h
                 .symbol
                 .as_deref()
@@ -583,16 +784,26 @@ pub fn format_diff_report_compact(rep: &CompactDiffReport, max_lines: usize) -> 
                 if body_lines.len() < cap {
                     body_lines.push(format!("  {dl}"));
                 } else {
-                    omitted += 1;
+                    omitted_lines += 1;
                 }
             }
         }
     }
 
-    if omitted > 0 {
-        body_lines.push(format!(
-            "... (+{omitted} more diff lines omitted; narrow with subpath/files or raise --max-lines)"
-        ));
+    if omitted_files > 0 || omitted_lines > 0 {
+        if body_lines.len() >= cap && !body_lines.is_empty() {
+            body_lines.pop();
+            omitted_lines += 1;
+        }
+        if omitted_files > 0 {
+            body_lines.push(format!(
+                "... (+{omitted_files} files, +{omitted_lines} diff lines omitted; narrow with subpath/files or raise --max-lines)"
+            ));
+        } else {
+            body_lines.push(format!(
+                "... (+{omitted_lines} more diff lines omitted; narrow with subpath/files or raise --max-lines)"
+            ));
+        }
     }
 
     let body = body_lines.join("\n");
@@ -1153,8 +1364,8 @@ pub fn run_folded_command(
         .map_err(|e| format!("Failed waiting for '{prog}': {e}"))?;
     let exit_code = status.code().unwrap_or(1);
 
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
+    let (out_bytes, out_truncated) = out_handle.join().unwrap_or_default();
+    let (err_bytes, err_truncated) = err_handle.join().unwrap_or_default();
 
     let out_s = String::from_utf8_lossy(&out_bytes);
     let err_s = String::from_utf8_lossy(&err_bytes);
@@ -1165,7 +1376,15 @@ pub fn run_folded_command(
         (false, false) => format!("{out_s}\n{err_s}"),
     };
 
-    let rep = fold_cli_output(&combined, Some(exit_code), max_lines);
+    let mut rep = fold_cli_output(&combined, Some(exit_code), max_lines);
+    if out_truncated || err_truncated {
+        rep.truncated = true;
+        rep.lines.push(
+            "... (raw output exceeded 16 MiB capture cap; remaining stream drained cleanly)"
+                .to_owned(),
+        );
+        rep.emitted_lines = rep.lines.len();
+    }
     Ok((rep, exit_code))
 }
 
@@ -1391,5 +1610,197 @@ mod tests {
         assert_eq!(staged_rep.files[0].path, "src/lib.rs");
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn read_bounded_pipe_drains_oversized_stream_to_eof_without_breaking_writer() {
+        let mut cursor = std::io::Cursor::new(vec![b'a'; 10_000]);
+        let (buf, truncated) = read_bounded_pipe(&mut cursor, 1024);
+        assert_eq!(buf.len(), 1024);
+        assert!(truncated);
+        assert_eq!(
+            cursor.position(),
+            10_000,
+            "Pipe reader must drain remaining bytes to EOF after reaching cap"
+        );
+    }
+
+    #[test]
+    fn annotate_diff_handles_new_files_multi_symbol_hunks_context_boundaries_and_historical_refs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let repo = std::env::temp_dir().join(format!(
+            "libredb_diff_annot_v251_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git must be available");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+
+        // Commit 1: separated sections so hunk 1 tests -U1 context boundary and hunk 2 spans alpha+beta
+        std::fs::write(
+            repo.join("src/mod_a.rs"),
+            concat!(
+                "pub fn short_prev() -> i32 {\n    1\n}\n",
+                "// sep 1\n// sep 2\n// sep 3\n// sep 4\n",
+                "pub fn alpha_fn() -> i32 {\n    10\n}\n",
+                "pub fn beta_fn() -> i32 {\n    20\n}\n",
+            ),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "v1"]);
+
+        // Commit 2:
+        // (a) append a brand-new longer function right after `short_prev` (-U1 context touches `}`)
+        // (b) modify across `alpha_fn` + `beta_fn` in one contiguous hunk
+        // (c) add a brand-new file with 3 functions of varying lengths
+        std::fs::write(
+            repo.join("src/mod_a.rs"),
+            concat!(
+                "pub fn short_prev() -> i32 {\n    1\n}\n",
+                "pub fn appended_longer_fn() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    a + b + c\n}\n",
+                "// sep 1\n// sep 2\n// sep 3\n// sep 4\n",
+                "pub fn alpha_fn() -> i32 {\n    11\n}\n",
+                "pub fn beta_fn() -> i32 {\n    22\n}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/brand_new.rs"),
+            "pub fn big_one() -> i32 {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    x + y + z\n}\n\npub fn tiny() -> i32 {\n    0\n}\n\npub fn third() -> i32 {\n    9\n}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "v2"]);
+
+        // Commit 3: completely rewrite mod_a.rs in working tree so line numbers drift
+        std::fs::write(
+            repo.join("src/mod_a.rs"),
+            "// header\n// shifted\n// lines\n// down\n// far\npub fn unrelated_v3() -> i32 {\n    999\n}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "v3"]);
+
+        // Historical diff HEAD~2..HEAD~1 MUST resolve symbols against HEAD~1 (v2), not v3!
+        let opts = CompactDiffOptions {
+            git_ref: Some("HEAD~2..HEAD~1".to_owned()),
+            ..Default::default()
+        };
+        let rep = compute_compact_git_diff(&repo, &opts, &[]).unwrap();
+        let compact = format_diff_report_compact(&rep, 160);
+
+        let new_file = rep
+            .files
+            .iter()
+            .find(|f| f.path == "src/brand_new.rs")
+            .expect("brand_new.rs must be present");
+        assert_eq!(
+            new_file.hunks[0].symbol.as_deref(),
+            Some("[new file: 3 symbols]"),
+            "Brand-new file must not pick shortest function as single symbol: {compact}"
+        );
+
+        let mod_a = rep
+            .files
+            .iter()
+            .find(|f| f.path == "src/mod_a.rs")
+            .expect("mod_a.rs must be present");
+        assert!(
+            mod_a.hunks.iter().any(|h| {
+                h.symbol
+                    .as_deref()
+                    .is_some_and(|s| s.contains("appended_longer_fn") && !s.contains("short_prev"))
+            }),
+            "Appended function must not be misattributed to preceding short_prev via -U1 context:\n{compact}"
+        );
+        assert!(
+            mod_a.hunks.iter().any(|h| {
+                h.symbol
+                    .as_deref()
+                    .is_some_and(|s| s.contains("[2 syms: alpha_fn, beta_fn]"))
+            }),
+            "Multi-symbol hunk must emit multi-symbol annotation:\n{compact}"
+        );
+        assert!(
+            !compact.contains("unrelated_v3"),
+            "Historical --ref diff must not read current working-tree v3 symbols:\n{compact}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn format_diff_report_compact_strictly_enforces_max_lines_including_headers() {
+        let mut files = Vec::new();
+        for f_idx in 0..25 {
+            let mut hunks = Vec::new();
+            for h_idx in 0..5 {
+                hunks.push(DiffHunkSummary {
+                    old_start: (h_idx * 10 + 1) as u32,
+                    old_count: 2,
+                    new_start: (h_idx * 10 + 1) as u32,
+                    new_count: 3,
+                    added: 1,
+                    removed: 0,
+                    symbol: Some(format!("[fn sym_{f_idx}_{h_idx} L1-L5]")),
+                    lines: vec![
+                        " context".to_owned(),
+                        format!("+let x = {h_idx};"),
+                        " context2".to_owned(),
+                    ],
+                });
+            }
+            files.push(DiffFileSummary {
+                path: format!("src/file_{f_idx}.rs"),
+                status: "M".to_owned(),
+                added: 5,
+                removed: 0,
+                redacted: false,
+                binary: false,
+                lockfile_omitted: false,
+                symbols_touched: vec![format!("sym_{f_idx}_0")],
+                hunks,
+            });
+        }
+        let rep = CompactDiffReport {
+            scope: "ref:v1..v2".to_owned(),
+            files_changed: files.len(),
+            total_added: 125,
+            total_removed: 0,
+            raw_diff_bytes: 50_000,
+            truncated: true,
+            omitted_lines: 400,
+            files,
+        };
+        let rendered = format_diff_report_compact(&rep, 40);
+        let line_count = rendered.lines().count();
+        assert!(
+            line_count <= 41,
+            "Expected <= 41 total lines (1 summary + <= 40 body) for --max-lines 40, got {line_count}:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("files, +") && rendered.contains("diff lines omitted"),
+            "Expected omitted files and lines footer:\n{rendered}"
+        );
     }
 }

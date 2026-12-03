@@ -81,6 +81,8 @@ pub(crate) struct ReleaseAssetSelection {
     pub latest_version: String,
     pub asset_name: String,
     pub download_url: String,
+    pub python_ext_asset_name: Option<String>,
+    pub python_ext_download_url: Option<String>,
 }
 
 struct StagingCleanupGuard {
@@ -1469,11 +1471,67 @@ pub(crate) fn parse_and_select_release_asset(
         ));
     }
 
+    // Optional matching Python binding asset (`libredb.pyd` on Windows, `libredb.so` on Linux)
+    let mut py_chosen: Option<(String, String)> = None;
+    for (name, url) in &parsed_assets {
+        let low = name.to_ascii_lowercase();
+        let exact_match = if os == "windows" {
+            low == "libredb.pyd"
+        } else {
+            low == "libredb.so" || low == "libredb.abi3.so"
+        };
+        if exact_match {
+            py_chosen = Some((name.clone(), url.clone()));
+            break;
+        }
+    }
+    if py_chosen.is_none() {
+        for (name, url) in &parsed_assets {
+            let low = name.to_ascii_lowercase();
+            if !low.contains("libredb") {
+                continue;
+            }
+            if os == "windows" {
+                if !low.ends_with(".pyd") {
+                    continue;
+                }
+                if arch == "x86_64" && low.contains("arm64") {
+                    continue;
+                }
+                if arch == "aarch64" && !low.contains("arm64") && !low.contains("aarch64") {
+                    continue;
+                }
+                py_chosen = Some((name.clone(), url.clone()));
+                break;
+            } else if os == "linux" && low.ends_with(".so") {
+                let has_arch = arch_aliases.iter().any(|k| low.contains(k));
+                if has_arch {
+                    py_chosen = Some((name.clone(), url.clone()));
+                    break;
+                }
+            }
+        }
+    }
+    let (python_ext_asset_name, python_ext_download_url) = if let Some((py_name, py_url)) = py_chosen
+    {
+        if !is_trusted_github_release_url(&py_url, repo) {
+            return Err(format!(
+                "Refusing untrusted Python extension download URL '{}' for repository '{repo}'.",
+                py_url
+            ));
+        }
+        (Some(py_name), Some(py_url))
+    } else {
+        (None, None)
+    };
+
     Ok(ReleaseAssetSelection {
         tag_name,
         latest_version,
         asset_name,
         download_url,
+        python_ext_asset_name,
+        python_ext_download_url,
     })
 }
 
@@ -1684,6 +1742,89 @@ fn format_staged_update_filename(pid: u32, nanos: u128, is_windows: bool) -> Str
     format!(".libredb_stage_{pid}_{nanos}{ext}")
 }
 
+fn verify_shared_lib_magic(path: &Path) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| {
+        format!(
+            "Failed to read downloaded Python extension '{}': {e}",
+            path.display()
+        )
+    })?;
+    if bytes.len() < 4 {
+        return Err(format!(
+            "Downloaded Python extension '{}' is truncated ({} bytes).",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    if cfg!(windows) {
+        if &bytes[..2] != b"MZ" {
+            return Err(format!(
+                "Downloaded Python extension '{}' is not a valid Windows PE/PYD binary.",
+                path.display()
+            ));
+        }
+    } else if &bytes[..4] != b"\x7fELF" {
+        return Err(format!(
+            "Downloaded Python extension '{}' is not a valid Linux ELF shared object.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn sync_release_python_ext_if_present(
+    repo: &str,
+    selection: &ReleaseAssetSelection,
+    stage_dir: &Path,
+    target_bin_dirs: &[PathBuf],
+    nanos: u128,
+) -> Vec<String> {
+    let (Some(py_asset), Some(py_url)) = (
+        selection.python_ext_asset_name.as_deref(),
+        selection.python_ext_download_url.as_deref(),
+    ) else {
+        return Vec::new();
+    };
+    let ext = if cfg!(windows) { "pyd" } else { "so" };
+    let target_filename = if cfg!(windows) {
+        "libredb.pyd"
+    } else {
+        "libredb.so"
+    };
+    let staged_py = stage_dir.join(format!(
+        ".libredb_stage_py_{}_{nanos}.{ext}",
+        std::process::id()
+    ));
+    let _py_cleanup = StagingCleanupGuard::new(staged_py.clone());
+
+    if let Err(err) =
+        download_release_asset(repo, &selection.tag_name, py_asset, py_url, &staged_py)
+    {
+        eprintln!("[WARN] Skipping optional Python binding '{py_asset}' update: {err}");
+        return Vec::new();
+    }
+    strip_zone_identifier(&staged_py);
+    if let Err(err) = verify_shared_lib_magic(&staged_py) {
+        eprintln!("[WARN] Rejecting downloaded Python binding '{py_asset}': {err}");
+        return Vec::new();
+    }
+
+    let mut installed = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    for dir in target_bin_dirs {
+        let key = canonical_compare_key(dir);
+        if seen_keys.contains(&key) {
+            continue;
+        }
+        seen_keys.push(key);
+        let dst = dir.join(target_filename);
+        if install_binary_hot_safe(&staged_py, &dst).is_ok() {
+            installed.push(dst.display().to_string());
+        }
+    }
+    installed
+}
+
 pub fn execute_update_command(opts: &UpdateOptions) -> Result<UpdateReport, String> {
     let repo = validate_github_repo(opts.repo.as_deref().unwrap_or(DEFAULT_GITHUB_REPO))?;
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
@@ -1713,7 +1854,7 @@ pub fn execute_update_command(opts: &UpdateOptions) -> Result<UpdateReport, Stri
     }
 
     if selection.latest_version == current_version && !opts.force {
-        let rep = execute_install_command(&InstallOptions {
+        let mut rep = execute_install_command(&InstallOptions {
             binary_path: None,
             profile: opts.profile.clone(),
             no_hooks: opts.no_hooks,
@@ -1722,6 +1863,34 @@ pub fn execute_update_command(opts: &UpdateOptions) -> Result<UpdateReport, Stri
             global_path: opts.global_path.clone(),
             quiet_stdout: opts.quiet_stdout,
         })?;
+        let py_name = if cfg!(windows) {
+            "libredb.pyd"
+        } else {
+            "libredb.so"
+        };
+        let canonical_bin_dir = home_dir.join(".gemini").join("libredb").join("bin");
+        if selection.python_ext_download_url.is_some() && !canonical_bin_dir.join(py_name).is_file()
+        {
+            if let Ok(stage_dir) =
+                pick_writable_staging_dir(&home_dir, opts.fallback_drive.as_deref())
+            {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let mut dirs = vec![canonical_bin_dir];
+                if let Some(mcp_parent) = Path::new(&rep.mcp_command).parent() {
+                    if !mcp_parent.as_os_str().is_empty() {
+                        dirs.push(mcp_parent.to_path_buf());
+                    }
+                }
+                for p in sync_release_python_ext_if_present(&repo, &selection, &stage_dir, &dirs, nanos)
+                {
+                    if !rep.installed_binaries.contains(&p) {
+                        rep.installed_binaries.push(p);
+                    }
+                }
+            }
+        }
         return Ok(UpdateReport {
             current_version,
             latest_version: selection.latest_version,
@@ -1811,6 +1980,31 @@ pub fn execute_update_command(opts: &UpdateOptions) -> Result<UpdateReport, Stri
         format!("Staged installer returned invalid JSON output: {e} ({json_txt})")
     })?;
 
+    let mut installed_binaries: Vec<String> = rep_val["installed_binaries"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mcp_command = rep_val["mcp_command"].as_str().unwrap_or("").to_owned();
+    let mut py_target_dirs = vec![home_dir.join(".gemini").join("libredb").join("bin")];
+    if let Some(mcp_parent) = Path::new(&mcp_command).parent() {
+        if !mcp_parent.as_os_str().is_empty() {
+            py_target_dirs.push(mcp_parent.to_path_buf());
+        }
+    }
+    for py_installed in
+        sync_release_python_ext_if_present(&repo, &selection, &stage_dir, &py_target_dirs, nanos)
+    {
+        if !installed_binaries.contains(&py_installed) {
+            installed_binaries.push(py_installed);
+        }
+    }
+
     Ok(UpdateReport {
         current_version,
         latest_version: selection.latest_version,
@@ -1831,20 +2025,12 @@ pub fn execute_update_command(opts: &UpdateOptions) -> Result<UpdateReport, Stri
             } else {
                 InstallProfile::Neutral
             },
-            mcp_command: rep_val["mcp_command"].as_str().unwrap_or("").to_owned(),
+            mcp_command,
             hooks_enabled: rep_val["hooks_enabled"].as_bool().unwrap_or(false),
             hook_command: rep_val["hook_command"].as_str().map(ToOwned::to_owned),
             plugin_dir: rep_val["plugin_dir"].as_str().unwrap_or("").to_owned(),
             global_ldb: rep_val["global_ldb"].as_str().unwrap_or("").to_owned(),
-            installed_binaries: rep_val["installed_binaries"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            installed_binaries,
             ripgrep_path: rep_val["ripgrep_path"].as_str().map(ToOwned::to_owned),
         }),
     })
@@ -2087,5 +2273,67 @@ mod tests {
         let lin_name = format_staged_update_filename(1234, 987654321, false);
         assert!(lin_name.starts_with(".libredb_stage_"));
         assert!(!lin_name.ends_with(".exe"));
+    }
+
+    #[test]
+    fn release_asset_selector_picks_optional_python_binding_and_validates_magic() {
+        let sample = serde_json::to_vec(&json!({
+            "tag_name": "v2.5.1",
+            "assets": [
+                {
+                    "name": "libredb-v2.5.1-windows-x64.exe",
+                    "browser_download_url": "https://github.com/scorpion421/LibreDB/releases/download/v2.5.1/libredb-v2.5.1-windows-x64.exe"
+                },
+                {
+                    "name": "libredb.pyd",
+                    "browser_download_url": "https://github.com/scorpion421/LibreDB/releases/download/v2.5.1/libredb.pyd"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let win =
+            parse_and_select_release_asset(&sample, "scorpion421/LibreDB", "windows", "x86_64")
+                .unwrap();
+        assert_eq!(win.asset_name, "libredb-v2.5.1-windows-x64.exe");
+        assert_eq!(win.python_ext_asset_name.as_deref(), Some("libredb.pyd"));
+        assert!(win
+            .python_ext_download_url
+            .as_deref()
+            .is_some_and(|u| u.ends_with("/libredb.pyd")));
+
+        let evil_pyd = serde_json::to_vec(&json!({
+            "tag_name": "v2.5.1",
+            "assets": [
+                {
+                    "name": "libredb-v2.5.1-windows-x64.exe",
+                    "browser_download_url": "https://github.com/scorpion421/LibreDB/releases/download/v2.5.1/libredb-v2.5.1-windows-x64.exe"
+                },
+                {
+                    "name": "libredb.pyd",
+                    "browser_download_url": "https://evil.example.com/libredb.pyd"
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(
+            parse_and_select_release_asset(&evil_pyd, "scorpion421/LibreDB", "windows", "x86_64")
+                .is_err(),
+            "Untrusted Python extension download URL must fail closed"
+        );
+
+        let dir = temp_installer_dir("pyd_magic");
+        fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.bin");
+        let bad = dir.join("bad.bin");
+        if cfg!(windows) {
+            fs::write(&good, b"MZ\x90\x00test").unwrap();
+        } else {
+            fs::write(&good, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        fs::write(&bad, b"<html>404 Not Found</html>").unwrap();
+        assert!(verify_shared_lib_magic(&good).is_ok());
+        assert!(verify_shared_lib_magic(&bad).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

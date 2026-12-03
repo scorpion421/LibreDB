@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.1] - 2026-12-03
+
+### Fixed
+- **Accurate symbol annotations on large diffs, new files, context boundaries, and historical revisions (`libredb diff`, `MCP` `libredb_code` `action="diff"`)**: Matches symbols strictly against changed lines rather than trailing context lines, checks for strictly enclosing symbols before emitting compact multi-symbol summaries (`[N syms: ...]`), labels whole new files by symbol count (`[new file: N symbols]`) instead of picking the shortest function, and reads historical target revisions directly from Git when diffing `--ref` ranges or staged changes.
+- **Strict `--max-lines` enforcement across diff file and hunk headers (`libredb diff`, `MCP` `libredb_code`)**: Counts file and hunk headers against the requested `--max-lines` ceiling and summarizes remaining files cleanly at the end (`... (+N files, +M diff lines omitted)`) so large multi-file diffs never exceed the requested line budget.
+- **Zero false-positive pre-compaction hints after upgrading from `v2.4.x` (`PreInvocation` hook)**: Migrates legacy `v2.4.x` transcript cursors cleanly by anchoring epoch byte growth to the current offset on first read and skipping the pre-compact reminder on legacy session cursors until the next fresh epoch hydrates.
+- **Safe stream draining past the 16 MiB capture cap (`libredb diff`, `libredb run`)**: Drains excess child output to a sink after hitting the 16 MiB memory cap instead of closing the pipe early, preventing `SIGPIPE` or broken-pipe failures in long-running builds while marking output as truncated.
+- **Automatic `libredb.pyd` synchronization during self-updates (`libredb update`)**: Downloads, validates, and hot-safe installs matching Python extension release assets (`libredb.pyd` on Windows, `libredb.so` on Linux) alongside the CLI executable whenever present in the GitHub release.
+
 ## [2.5.0] - 2026-12-03
 
 ### Added

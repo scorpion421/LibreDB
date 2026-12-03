@@ -13,7 +13,7 @@ pub struct TranscriptEpochState {
     pub conversation_id: String,
     pub last_byte_offset: u64,
     #[serde(default)]
-    pub epoch_start_byte_offset: u64,
+    pub epoch_start_byte_offset: Option<u64>,
     pub checkpoint_count: u32,
     /// `1 + checkpoint_count` - increments automatically whenever Antigravity compacts context!
     pub active_epoch: u32,
@@ -53,13 +53,21 @@ pub fn sync_transcript_epoch(
     transcript_jsonl: &Path,
 ) -> Result<u32> {
     let cursor_key = format!("sys::transcript_epoch::{conversation_id}");
+    let mut migrated_epoch_start = false;
     let mut state = match db.get_by_key(NodeKind::TranscriptCursor, &cursor_key) {
-        Ok(rec) => serde_json::from_slice::<TranscriptEpochState>(&rec.payload)
-            .map_err(|_| LibreDbError::CorruptFormat("corrupt transcript_epoch json"))?,
+        Ok(rec) => {
+            let mut st = serde_json::from_slice::<TranscriptEpochState>(&rec.payload)
+                .map_err(|_| LibreDbError::CorruptFormat("corrupt transcript_epoch json"))?;
+            if st.epoch_start_byte_offset.is_none() {
+                st.epoch_start_byte_offset = Some(st.last_byte_offset);
+                migrated_epoch_start = true;
+            }
+            st
+        }
         Err(LibreDbError::KeyNotFound { .. }) => TranscriptEpochState {
             conversation_id: conversation_id.to_owned(),
             last_byte_offset: 0,
-            epoch_start_byte_offset: 0,
+            epoch_start_byte_offset: Some(0),
             checkpoint_count: 0,
             active_epoch: 1,
         },
@@ -75,11 +83,20 @@ pub fn sync_transcript_epoch(
     if file_len < state.last_byte_offset {
         // Transcript was truncated/recreated; reset offset safely.
         state.last_byte_offset = 0;
-        state.epoch_start_byte_offset = 0;
+        state.epoch_start_byte_offset = Some(0);
         state.checkpoint_count = 0;
     }
 
     if file_len == state.last_byte_offset {
+        if migrated_epoch_start {
+            if let Ok(encoded) = serde_json::to_vec(&state) {
+                let _ = db.put(
+                    WriteRequest::new(NodeKind::TranscriptCursor, encoded)
+                        .with_key(cursor_key)
+                        .with_importance(32),
+                );
+            }
+        }
         return Ok(state.active_epoch.max(1));
     }
 
@@ -95,7 +112,7 @@ pub fn sync_transcript_epoch(
         let line = raw_line.trim_end_matches(['\r', '\n']);
         if is_compaction_checkpoint_line(line) {
             added_checkpoints += 1;
-            state.epoch_start_byte_offset = cursor_offset;
+            state.epoch_start_byte_offset = Some(cursor_offset);
         }
     }
 
@@ -115,7 +132,7 @@ pub fn sync_transcript_epoch(
 }
 
 /// Returns the number of bytes appended to `transcript.jsonl` since the current compaction
-/// epoch began (`0` if no cursor exists yet).
+/// epoch began (`0` if no cursor or epoch start offset exists yet).
 pub fn transcript_epoch_bytes_grown(db: &LibreDb, conversation_id: &str) -> u64 {
     let cursor_key = format!("sys::transcript_epoch::{conversation_id}");
     let Ok(rec) = db.get_by_key(NodeKind::TranscriptCursor, &cursor_key) else {
@@ -124,9 +141,10 @@ pub fn transcript_epoch_bytes_grown(db: &LibreDb, conversation_id: &str) -> u64 
     let Ok(state) = serde_json::from_slice::<TranscriptEpochState>(&rec.payload) else {
         return 0;
     };
-    state
-        .last_byte_offset
-        .saturating_sub(state.epoch_start_byte_offset)
+    let Some(epoch_start) = state.epoch_start_byte_offset else {
+        return 0;
+    };
+    state.last_byte_offset.saturating_sub(epoch_start)
 }
 
 /// Structured task record stored natively as `NodeKind::Task`.

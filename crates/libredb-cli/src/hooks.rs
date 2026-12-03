@@ -855,54 +855,54 @@ fn evaluate_pre_invocation_payload_inner(
                             "pre_compact_hint_kb",
                             DEFAULT_PRE_COMPACT_HINT_KB,
                         );
-                        let hydrated_max_cog_id = cur_json
-                            .get("hydrated_max_cog_id")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(u64::MAX);
+                        let hydrated_max_cog_id_opt =
+                            cur_json.get("hydrated_max_cog_id").and_then(Value::as_u64);
                         let grown_bytes =
                             libredb_cognitive::transcript_epoch_bytes_grown(&proj_db, cid);
-                        if hint_kb > 0
-                            && prior_hint_epoch < epoch
-                            && grown_bytes >= hint_kb.saturating_mul(1024)
-                            && max_cognitive_node_id(&proj_db) <= hydrated_max_cog_id
-                        {
-                            let updated_cur = json!({
-                                "conversation_id": cid,
-                                "epoch_count": epoch,
-                                "dedup_token": dedup_token,
-                                "inferred_workspace": ws_key,
-                                "hydrated_max_cog_id": hydrated_max_cog_id,
-                                "pre_compact_hint_epoch": epoch,
-                            });
-                            if let Ok(bytes) = serde_json::to_vec(&updated_cur) {
-                                let _ = proj_db.put(
-                                    WriteRequest::new(NodeKind::TranscriptCursor, bytes)
-                                        .with_key(proj_cur_key)
-                                        .with_importance(64),
+                        if let Some(hydrated_max_cog_id) = hydrated_max_cog_id_opt {
+                            if hint_kb > 0
+                                && prior_hint_epoch < epoch
+                                && grown_bytes >= hint_kb.saturating_mul(1024)
+                                && max_cognitive_node_id(&proj_db) <= hydrated_max_cog_id
+                            {
+                                let updated_cur = json!({
+                                    "conversation_id": cid,
+                                    "epoch_count": epoch,
+                                    "dedup_token": dedup_token,
+                                    "inferred_workspace": ws_key,
+                                    "hydrated_max_cog_id": hydrated_max_cog_id,
+                                    "pre_compact_hint_epoch": epoch,
+                                });
+                                if let Ok(bytes) = serde_json::to_vec(&updated_cur) {
+                                    let _ = proj_db.put(
+                                        WriteRequest::new(NodeKind::TranscriptCursor, bytes)
+                                            .with_key(proj_cur_key)
+                                            .with_importance(64),
+                                    );
+                                }
+                                let grown_kb = grown_bytes / 1024;
+                                let hint = format!(
+                                    "[LibreDB Pre-Compact] Transcript grew to {grown_kb} KiB in epoch {epoch} with no memory write yet; persist open architectural decisions or task state via libredb_memorize before compaction."
                                 );
+                                let emitted_tok = ((hint.len() + 3) / 4) as u64;
+                                let evt = crate::telemetry::TelemetryEvent::HookHydration {
+                                    dedup_skipped: true,
+                                    baseline_tokens: 420,
+                                    emitted_tokens: emitted_tok,
+                                };
+                                if let Some(ref root) = ws_root {
+                                    crate::telemetry::record_workspace_event(root, evt);
+                                } else {
+                                    crate::telemetry::record_event(evt);
+                                }
+                                return Ok(json!({
+                                    "injectSteps": [{
+                                        "systemMessage": {
+                                            "systemMessage": hint
+                                        }
+                                    }]
+                                }));
                             }
-                            let grown_kb = grown_bytes / 1024;
-                            let hint = format!(
-                                "[LibreDB Pre-Compact] Transcript grew to {grown_kb} KiB in epoch {epoch} with no memory write yet; persist open architectural decisions or task state via libredb_memorize before compaction."
-                            );
-                            let emitted_tok = ((hint.len() + 3) / 4) as u64;
-                            let evt = crate::telemetry::TelemetryEvent::HookHydration {
-                                dedup_skipped: true,
-                                baseline_tokens: 420,
-                                emitted_tokens: emitted_tok,
-                            };
-                            if let Some(ref root) = ws_root {
-                                crate::telemetry::record_workspace_event(root, evt);
-                            } else {
-                                crate::telemetry::record_event(evt);
-                            }
-                            return Ok(json!({
-                                "injectSteps": [{
-                                    "systemMessage": {
-                                        "systemMessage": hint
-                                    }
-                                }]
-                            }));
                         }
                     }
 
@@ -4393,6 +4393,131 @@ fn unique_end() {
             rc2["injectSteps"].as_array().unwrap().len(),
             0,
             "Setting pre_compact_hint_kb=0 must disable Pre-Compact hint: {rc2}"
+        );
+
+        drop(pdb);
+        drop(gdb);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn legacy_v24_cursors_never_trigger_false_pre_compact_hint() {
+        use libredb_core::{LibreDb, NodeKind, WriteRequest};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("libredb_legacy_cursor_{}_{}", std::process::id(), nanos));
+        let ws = base_dir.join("proj");
+        let agents_dir = ws.join(".agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+
+        let global_path = base_dir.join("customizations.ldb");
+        let gdb = LibreDb::open(&global_path).unwrap();
+        let proj_path = agents_dir.join("memory.ldb");
+        let pdb = LibreDb::open(&proj_path).unwrap();
+        pdb.put(
+            WriteRequest::new(NodeKind::Fact, b"active_version = 2.5.1".to_vec())
+                .with_key("active_version")
+                .with_importance(200),
+        )
+        .unwrap();
+        pdb.put(
+            WriteRequest::new(NodeKind::Config, b"4".to_vec())
+                .with_key("pre_compact_hint_kb")
+                .with_importance(200),
+        )
+        .unwrap();
+
+        let transcript = base_dir.join("transcript_legacy.jsonl");
+        let initial_content = "x".repeat(20_000);
+        fs::write(
+            &transcript,
+            format!("{{\"type\":\"USER_INPUT\",\"content\":\"{initial_content}\"}}\n"),
+        )
+        .unwrap();
+        let initial_len = fs::metadata(&transcript).unwrap().len();
+
+        // Seed genuine v2.4.x cursors (missing `epoch_start_byte_offset` and `hydrated_max_cog_id`)
+        let ws_key = ws
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let legacy_epoch = json!({
+            "conversation_id": "cid-legacy",
+            "last_byte_offset": initial_len,
+            "checkpoint_count": 24,
+            "active_epoch": 25
+        });
+        pdb.put(
+            WriteRequest::new(
+                NodeKind::TranscriptCursor,
+                serde_json::to_vec(&legacy_epoch).unwrap(),
+            )
+            .with_key("sys::transcript_epoch::cid-legacy")
+            .with_importance(32),
+        )
+        .unwrap();
+        // Match the exact dedup_token format produced by resolve_hook_workspace (strip_verbatim_prefix + canonicalize)
+        let canon_ws = crate::security::canonicalize_with_missing_tail(&ws).unwrap_or_else(|| ws.clone());
+        let clean_ws = crate::security::strip_verbatim_prefix(&canon_ws);
+        let dedup_ws_key = if clean_ws.exists() {
+            canon_ws
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        } else {
+            ws_key
+        };
+        let legacy_dedup = json!({
+            "conversation_id": "cid-legacy",
+            "epoch_count": 25,
+            "dedup_token": format!("{dedup_ws_key}@ep=25"),
+            "inferred_workspace": dedup_ws_key
+        });
+        pdb.put(
+            WriteRequest::new(
+                NodeKind::TranscriptCursor,
+                serde_json::to_vec(&legacy_dedup).unwrap(),
+            )
+            .with_key("sys::pre_inv_dedup::cid-legacy")
+            .with_importance(64),
+        )
+        .unwrap();
+        crate::security::seal_workspace_memory(&gdb, &pdb, &ws).unwrap();
+
+        // Append a small 100-byte turn -> must NOT falsely report 20 KiB historical growth!
+        let mut updated = fs::read_to_string(&transcript).unwrap();
+        updated.push_str("{\"type\":\"USER_INPUT\",\"content\":\"short follow-up\"}\n");
+        fs::write(&transcript, &updated).unwrap();
+
+        let resp = super::evaluate_pre_invocation_payload(
+            &json!({
+                "conversationId": "cid-legacy",
+                "transcriptPath": transcript.to_string_lossy(),
+                "workspacePaths": [canon_ws.to_string_lossy()],
+                "lastUserInput": "short follow-up"
+            }),
+            Some(&global_path),
+        )
+        .unwrap();
+        assert_eq!(
+            resp["injectSteps"].as_array().unwrap().len(),
+            0,
+            "Upgraded v2.4.x cursor must never trigger a false Pre-Compact alarm: {resp}"
+        );
+
+        // Verify epoch_start_byte_offset was migrated cleanly to initial_len
+        let grown = libredb_cognitive::transcript_epoch_bytes_grown(&pdb, "cid-legacy");
+        assert!(
+            grown < 512,
+            "Migrated legacy cursor must measure only delta since upgrade, got {grown} bytes"
         );
 
         drop(pdb);
