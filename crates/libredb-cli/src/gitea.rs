@@ -559,11 +559,9 @@ pub fn cmd_gitea_init(
     }
     record_learned_workspace(&ldb, &clean_root);
     println!(
-        "[OK] Initialized Git & linked remote '{linked_remote_name}' ('{}') -> {}/{}/{}",
+        "[OK] Initialized Git & linked remote '{linked_remote_name}' ('{}') -> {}",
         clean_root.display(),
-        cfg.url,
-        cfg.user,
-        repo_name
+        clone_url.trim_end_matches(".git")
     );
     Ok(())
 }
@@ -756,7 +754,15 @@ pub fn cmd_gitea_sync(
     for (rem_name, rem_url) in &target_remotes {
         validate_safe_git_identifier(rem_name, "remote name")?;
         if cfg.is_gitea_remote_url(rem_url) && !cfg.user.is_empty() && !cfg.token.is_empty() {
-            let _ = ensure_remote_repo_created(&cfg, &repo_name);
+            let (rem_owner, rem_repo) = parse_owner_and_repo_from_remote_url(rem_url)
+                .unwrap_or_else(|| (cfg.user.clone(), repo_name.clone()));
+            if !cfg.user.is_empty() && !rem_owner.eq_ignore_ascii_case(&cfg.user) {
+                eprintln!(
+                    "  [WARN] Remote '{rem_name}' targets Gitea owner '{rem_owner}' while gitea_user is '{}'.",
+                    cfg.user
+                );
+            }
+            ensure_remote_repo_created_for_owner(&cfg, &rem_owner, &rem_repo)?;
         }
     }
     // Atomic preflight across ALL target remotes BEFORE creating a local commit or pushing any
@@ -2220,14 +2226,15 @@ fn list_remote_repos(cfg: &GiteaConfig) -> Vec<(String, String)> {
     out
 }
 
-fn inspect_remote_repo(
+fn inspect_remote_repo_for_owner(
     cfg: &GiteaConfig,
+    owner: &str,
     repo_name: &str,
 ) -> Option<(bool, bool, String, String)> {
     let url = format!(
         "{}/api/v1/repos/{}/{}",
         cfg.url,
-        percent_encode(&cfg.user),
+        percent_encode(owner),
         percent_encode(repo_name)
     );
     match http_request("GET", &url, &cfg.token, cfg.allow_insecure_http, None, None) {
@@ -2251,16 +2258,52 @@ fn inspect_remote_repo(
     }
 }
 
+fn inspect_remote_repo(
+    cfg: &GiteaConfig,
+    repo_name: &str,
+) -> Option<(bool, bool, String, String)> {
+    inspect_remote_repo_for_owner(cfg, &cfg.user, repo_name)
+}
+
+fn resolve_authenticated_gitea_login(cfg: &GiteaConfig) -> Option<String> {
+    let url = format!("{}/api/v1/user", cfg.url);
+    let Ok((200, body)) = http_request("GET", &url, &cfg.token, cfg.allow_insecure_http, None, None)
+    else {
+        return None;
+    };
+    let v: Value = serde_json::from_slice(&body).ok()?;
+    v.get("login")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn ensure_remote_repo_created(
     cfg: &GiteaConfig,
     repo_name: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    ensure_remote_repo_created_for_owner(cfg, &cfg.user, repo_name)
+}
+
+pub(crate) fn ensure_remote_repo_created_for_owner(
+    cfg: &GiteaConfig,
+    target_owner: &str,
+    repo_name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     validate_safe_git_identifier(repo_name, "repository name")?;
-    if let Some((true, _, _, clone_url)) = inspect_remote_repo(cfg, repo_name) {
-        if !clone_url.is_empty() {
-            return Ok(clone_url);
+    let desired_owner = target_owner.trim();
+    if !desired_owner.is_empty() {
+        validate_safe_git_identifier(desired_owner, "repository owner")?;
+        if let Some((true, _, _, clone_url)) =
+            inspect_remote_repo_for_owner(cfg, desired_owner, repo_name)
+        {
+            if !clone_url.is_empty() {
+                return Ok(clone_url);
+            }
         }
     }
+
     let payload = json!({
         "name": repo_name,
         "description": format!("Antigravity workspace {repo_name}"),
@@ -2269,7 +2312,31 @@ fn ensure_remote_repo_created(
         "default_branch": "main",
     });
     let payload_bytes = serde_json::to_vec(&payload)?;
-    let post_url = format!("{}/api/v1/user/repos", cfg.url);
+
+    // Route creation strictly to the configured owner namespace so a token belonging to a
+    // service/admin account (e.g. `Antigravity`) never silently creates repos under itself
+    // when `gitea_user` targets another user (`MickyFoley`) or organization.
+    let auth_login = resolve_authenticated_gitea_login(cfg);
+    let post_url = if desired_owner.is_empty()
+        || auth_login
+            .as_deref()
+            .is_some_and(|login| login.eq_ignore_ascii_case(desired_owner))
+    {
+        format!("{}/api/v1/user/repos", cfg.url)
+    } else {
+        let enc_owner = percent_encode(desired_owner);
+        let org_probe = format!("{}/api/v1/orgs/{enc_owner}", cfg.url);
+        let is_org = matches!(
+            http_request("GET", &org_probe, &cfg.token, cfg.allow_insecure_http, None, None),
+            Ok((200, _))
+        );
+        if is_org {
+            format!("{}/api/v1/orgs/{enc_owner}/repos", cfg.url)
+        } else {
+            format!("{}/api/v1/admin/users/{enc_owner}/repos", cfg.url)
+        }
+    };
+
     let (st, body) = http_request(
         "POST",
         &post_url,
@@ -2280,11 +2347,39 @@ fn ensure_remote_repo_created(
     )?;
     if st == 200 || st == 201 {
         let v: Value = serde_json::from_slice(&body)?;
+        if !desired_owner.is_empty() {
+            if let Some(actual_owner) = v
+                .get("owner")
+                .and_then(|o| o.get("login"))
+                .and_then(Value::as_str)
+            {
+                if !actual_owner.eq_ignore_ascii_case(desired_owner) {
+                    return Err(format!(
+                        "Gitea created repository under unexpected owner '{actual_owner}' instead of configured owner '{desired_owner}'."
+                    )
+                    .into());
+                }
+            }
+        }
         if let Some(c) = v.get("clone_url").and_then(Value::as_str) {
             return Ok(c.to_owned());
         }
+        return Ok(format!("{}/{desired_owner}/{repo_name}.git", cfg.url));
     }
-    Ok(format!("{}/{}/{repo_name}.git", cfg.url, cfg.user))
+    if st == 409 && !desired_owner.is_empty() {
+        if let Some((true, _, _, clone_url)) =
+            inspect_remote_repo_for_owner(cfg, desired_owner, repo_name)
+        {
+            if !clone_url.is_empty() {
+                return Ok(clone_url);
+            }
+        }
+    }
+    let body_msg = String::from_utf8_lossy(&body).trim().to_owned();
+    Err(format!(
+        "Failed to create Gitea repository '{desired_owner}/{repo_name}' via '{post_url}' (HTTP {st}): {body_msg}. Verify 'gitea_user' and token permissions."
+    )
+    .into())
 }
 
 /// Minimal, dependency-free HTTP/1.1 client over `std::net::TcpStream` for local loopback `http://`
@@ -3155,5 +3250,140 @@ mod tests {
         super::preflight_verify_remotes_fast_forward(&work_a, &cfg, &clean_remotes, "master").unwrap();
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ensure_remote_repo_created_targets_configured_owner_via_admin_or_org_api_and_fails_closed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_requests);
+        let base_clone = base_url.clone();
+
+        // Serve 12 requests across 3 scenarios (admin user create, org create, 403 fail-closed)
+        let handle = std::thread::spawn(move || {
+            for _ in 0..12 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let hdr_str = String::from_utf8_lossy(&raw[..end]);
+                            for line in hdr_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).into_owned();
+                let first_line = req.lines().next().unwrap_or("").to_owned();
+                seen_clone.lock().unwrap().push(first_line.clone());
+
+                let (status, body) = match first_line.as_str() {
+                    "GET /api/v1/user HTTP/1.1" => (
+                        "200 OK",
+                        r#"{"login":"Antigravity","is_admin":true}"#.to_owned(),
+                    ),
+                    "GET /api/v1/repos/MickyFoley/DemoRepo HTTP/1.1"
+                    | "GET /api/v1/repos/TeamOrg/OrgRepo HTTP/1.1"
+                    | "GET /api/v1/repos/BlockedUser/FailRepo HTTP/1.1"
+                    | "GET /api/v1/orgs/MickyFoley HTTP/1.1"
+                    | "GET /api/v1/orgs/BlockedUser HTTP/1.1" => {
+                        ("404 Not Found", r#"{"message":"not found"}"#.to_owned())
+                    }
+                    "GET /api/v1/orgs/TeamOrg HTTP/1.1" => {
+                        ("200 OK", r#"{"username":"TeamOrg"}"#.to_owned())
+                    }
+                    "POST /api/v1/admin/users/MickyFoley/repos HTTP/1.1" => (
+                        "201 Created",
+                        format!(
+                            r#"{{"clone_url":"{base_clone}/MickyFoley/DemoRepo.git","owner":{{"login":"MickyFoley"}}}}"#
+                        ),
+                    ),
+                    "POST /api/v1/orgs/TeamOrg/repos HTTP/1.1" => (
+                        "201 Created",
+                        format!(
+                            r#"{{"clone_url":"{base_clone}/TeamOrg/OrgRepo.git","owner":{{"login":"TeamOrg"}}}}"#
+                        ),
+                    ),
+                    "POST /api/v1/admin/users/BlockedUser/repos HTTP/1.1" => {
+                        ("403 Forbidden", r#"{"message":"must be site admin"}"#.to_owned())
+                    }
+                    _ => (
+                        "500 Internal Server Error",
+                        format!(r#"{{"unexpected":"{first_line}"}}"#),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let cfg = GiteaConfig {
+            url: base_url.clone(),
+            user: "MickyFoley".to_owned(),
+            token: "test_token_value".to_owned(),
+            service_name: "gitea".to_owned(),
+            allow_insecure_http: true,
+        };
+
+        // 1. Admin token owned by Antigravity creating under configured user MickyFoley
+        let url1 = super::ensure_remote_repo_created_for_owner(&cfg, "MickyFoley", "DemoRepo")
+            .expect("Admin user repo creation must succeed under MickyFoley");
+        assert_eq!(url1, format!("{base_url}/MickyFoley/DemoRepo.git"));
+
+        // 2. Organization target routes to /api/v1/orgs/{org}/repos
+        let url2 = super::ensure_remote_repo_created_for_owner(&cfg, "TeamOrg", "OrgRepo")
+            .expect("Org repo creation must succeed under TeamOrg");
+        assert_eq!(url2, format!("{base_url}/TeamOrg/OrgRepo.git"));
+
+        // 3. 403 Forbidden fails closed instead of falling back to /api/v1/user/repos
+        let err3 = super::ensure_remote_repo_created_for_owner(&cfg, "BlockedUser", "FailRepo")
+            .expect_err("Non-admin / 403 must fail closed without creating under token owner");
+        assert!(err3.to_string().contains("403"), "Expected HTTP 403 error, got: {err3}");
+
+        handle.join().unwrap();
+        let recorded = seen_requests.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|r| r.contains("POST /api/v1/user/repos")),
+            "Must NEVER call POST /api/v1/user/repos when target_owner differs from token login: {recorded:?}"
+        );
+        assert!(recorded
+            .iter()
+            .any(|r| r == "POST /api/v1/admin/users/MickyFoley/repos HTTP/1.1"));
+        assert!(recorded
+            .iter()
+            .any(|r| r == "POST /api/v1/orgs/TeamOrg/repos HTTP/1.1"));
     }
 }

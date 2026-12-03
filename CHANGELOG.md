@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.2] - 2026-12-03
+
+### Fixed
+- **Enforced configured Gitea owner namespace on repository creation and sync (`libredb git-init`, `libredb git-sync`)**: When the configured `gitea_user` differs from the authenticated API token owner (for example, an admin service token creating repositories for a personal user or organization), `LibreDB` now creates repositories directly under the target organization (`/api/v1/orgs/{owner}/repos`) or target user (`/api/v1/admin/users/{owner}/repos`) and fails closed on permission errors instead of silently creating repositories under the token owner's account. `git-init` now prints the exact linked remote URL, and `git-sync` resolves each Gitea remote's owner and repository name directly from its remote URL while warning on owner mismatches.
+
 ## [2.5.1] - 2026-12-03
 
 ### Fixed
