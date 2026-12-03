@@ -765,7 +765,7 @@ pub(super) fn dispatch_tool(
                 .and_then(Value::as_str)
                 .is_some_and(|f| f.eq_ignore_ascii_case("json"));
 
-            let allow_ws_infer = matches!(action, "impact" | "locate" | "grep")
+            let allow_ws_infer = matches!(action, "impact" | "locate" | "grep" | "diff")
                 || (action == "fim"
                     && first_file_hint.is_none()
                     && (sym.is_some() || !symbols_arr.is_empty()));
@@ -1220,6 +1220,96 @@ pub(super) fn dispatch_tool(
                     record_workspace_event(
                         &ws_root,
                         TelemetryEvent::Impact {
+                            baseline_tokens: baseline_tok.max(emitted_tok),
+                            emitted_tokens: emitted_tok,
+                        },
+                    );
+                    Ok(rendered)
+                }
+                "diff" => {
+                    check_target_access(&ws_root)?;
+                    if !crate::security::is_safe_auto_git_dir(state.global_db.as_deref(), &ws_root) {
+                        return Err(
+                            "LibreDB MCP access denied: workspace is not a trusted Git directory for action='diff'"
+                                .into(),
+                        );
+                    }
+                    let mut raw_subs: Vec<String> = Vec::new();
+                    if let Some(sub) = args
+                        .get("subpath")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        raw_subs.push(sub.trim().to_owned());
+                    }
+                    for f in &files_arr {
+                        if !f.trim().is_empty() {
+                            raw_subs.push(f.trim().to_owned());
+                        }
+                    }
+                    if raw_subs.is_empty() {
+                        if let Some(t) = target_opt.filter(|s| !s.trim().is_empty()) {
+                            raw_subs.push(t.trim().to_owned());
+                        }
+                    }
+                    let canon_ws = crate::security::canonicalize_with_missing_tail(&ws_root)
+                        .unwrap_or_else(|| ws_root.clone());
+                    let mut validated_subs: Vec<String> = Vec::new();
+                    for raw_sub in &raw_subs {
+                        let rp = resolve_rel(raw_sub);
+                        check_target_access(&rp)?;
+                        state.verify_target_belongs_to_workspace(&rp, &ws_root)?;
+                        let canon_rp = crate::security::canonicalize_with_missing_tail(&rp)
+                            .unwrap_or_else(|| rp.clone());
+                        let rel = canon_rp
+                            .strip_prefix(&canon_ws)
+                            .or_else(|_| rp.strip_prefix(&ws_root))
+                            .map_err(|_| {
+                                format!(
+                                    "LibreDB MCP access denied: diff subpath '{raw_sub}' escapes workspace"
+                                )
+                            })?;
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if !rel_str.is_empty() && !validated_subs.iter().any(|x| x == &rel_str) {
+                            validated_subs.push(rel_str);
+                        }
+                    }
+                    let max_lines = args
+                        .get("max_lines")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(crate::output_fold::DEFAULT_DIFF_MAX_LINES);
+                    let context_lines = args
+                        .get("context")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(1);
+                    let opts = crate::output_fold::CompactDiffOptions {
+                        staged: args.get("staged").and_then(Value::as_bool).unwrap_or(false),
+                        git_ref: args
+                            .get("git_ref")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        subpaths: validated_subs,
+                        max_lines,
+                        context_lines,
+                        include_symbols: true,
+                    };
+                    let report = crate::output_fold::compute_compact_git_diff(
+                        &ws_root,
+                        &opts,
+                        &protected_paths,
+                    )?;
+                    let rendered = if want_json {
+                        serde_json::to_string_pretty(&report)?
+                    } else {
+                        crate::output_fold::format_diff_report_compact(&report, opts.max_lines)
+                    };
+                    let emitted_tok = ((rendered.len() + 3) / 4) as u64;
+                    let baseline_tok = ((report.raw_diff_bytes.saturating_add(3)) / 4) as u64;
+                    record_workspace_event(
+                        &ws_root,
+                        TelemetryEvent::OutputFold {
                             baseline_tokens: baseline_tok.max(emitted_tok),
                             emitted_tokens: emitted_tok,
                         },

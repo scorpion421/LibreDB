@@ -37,7 +37,6 @@ pub use path_policy::{
     sanitize_git_ref_for_prompt, strip_verbatim_prefix,
 };
 pub(crate) use path_policy::canonicalize_with_missing_tail;
-#[cfg(any(feature = "git-automation", test))]
 pub use path_policy::is_safe_auto_git_dir;
 
 pub(crate) use seals::{
@@ -118,6 +117,25 @@ pub fn load_bool_config(
                 }
                 if matches!(low.as_str(), "0" | "false" | "no" | "off") {
                     return false;
+                }
+            }
+        }
+    }
+    default_val
+}
+
+/// Resolves an unsigned integer configuration value (`proj_db` overrides `global_db`, falling back to `default_val`).
+pub fn load_u64_config(
+    global_db: Option<&LibreDb>,
+    proj_db: Option<&LibreDb>,
+    key: &str,
+    default_val: u64,
+) -> u64 {
+    for db_opt in [proj_db, global_db] {
+        if let Some(db) = db_opt {
+            if let Ok(rec) = db.get_by_key(NodeKind::Config, key) {
+                if let Ok(n) = String::from_utf8_lossy(&rec.payload).trim().parse::<u64>() {
+                    return n;
                 }
             }
         }

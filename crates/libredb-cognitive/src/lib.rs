@@ -43,7 +43,8 @@ pub use skeleton::{
 };
 pub use transcript::{
     create_subagent_handoff, execute_atomic_batch, is_compaction_checkpoint_line,
-    sync_transcript_epoch, AtomicBatchReport, AtomicBatchSpec, TaskCapsule, TranscriptEpochState,
+    sync_transcript_epoch, transcript_epoch_bytes_grown, AtomicBatchReport, AtomicBatchSpec,
+    TaskCapsule, TranscriptEpochState,
 };
 pub use workspace::{
     extract_fim_slice, format_fim_batch_compact, format_grep_report_compact,

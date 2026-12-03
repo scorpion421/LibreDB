@@ -2410,3 +2410,147 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
         drop(state);
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn mcp_tools_list_schema_stays_compact_and_exposes_diff() {
+        use serde_json::{json, Value};
+
+        let mut state = McpServerState::new_with_workspace_root(None, None, None).unwrap();
+        let res = handle_rpc_method("tools/list", &json!({}), &mut state).unwrap();
+        let serialized = serde_json::to_string(&res).unwrap();
+        assert!(
+            serialized.len() <= 6_200,
+            "MCP tools/list schema regressed above 6,200 bytes (got {} bytes)",
+            serialized.len()
+        );
+        let tools = res["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        let code_tool = tools
+            .iter()
+            .find(|t| t["name"] == "libredb_code")
+            .expect("libredb_code must exist");
+        let actions: Vec<&str> = code_tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            actions.contains(&"diff"),
+            "libredb_code action enum must expose 'diff': {actions:?}"
+        );
+    }
+
+    #[test]
+    fn mcp_code_diff_annotates_symbols_redacts_secrets_and_blocks_ref_injection() {
+        use serde_json::json;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "libredb_mcp_diff_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let global_dir = tmp.join("global");
+        let global_path = global_dir.join("customizations.ldb");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&global_dir).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join(".agents")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(
+            repo.join("src/engine.rs"),
+            "pub fn run_calc(x: u64) -> u64 {\n    x + 1\n}\n",
+        )
+        .unwrap();
+        fs::write(repo.join(".env"), "SECRET_KEY=init\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // Seal & authorize workspace in global DB
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            let pdb = LibreDb::open(repo.join(".agents").join("memory.ldb")).unwrap();
+            crate::security::seal_workspace_memory(&gdb, &pdb, &repo).unwrap();
+        }
+
+        fs::write(
+            repo.join("src/engine.rs"),
+            "pub fn run_calc(x: u64) -> u64 {\n    x.saturating_add(2)\n}\n",
+        )
+        .unwrap();
+        fs::write(repo.join(".env"), "SECRET_KEY=TOP_SECRET_LEAK_GUARD\n").unwrap();
+
+        let mut state = McpServerState::new_with_workspace_root(
+            Some(&repo.join(".agents").join("memory.ldb")),
+            Some(&global_path),
+            Some(&repo),
+        )
+        .unwrap();
+
+        let ok = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "diff",
+                    "cwd": repo.to_string_lossy().to_string()
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let txt = ok["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains("[fn run_calc L1-L3]"), "Expected symbol annotation: {txt}");
+        assert!(txt.contains("[REDACTED sensitive file]"), "Expected .env redaction: {txt}");
+        assert!(!txt.contains("TOP_SECRET_LEAK_GUARD"), "Secret leaked: {txt}");
+
+        let inject_err = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "diff",
+                    "cwd": repo.to_string_lossy().to_string(),
+                    "git_ref": "--ext-diff"
+                }
+            }),
+            &mut state,
+        );
+        assert!(inject_err.is_err(), "Option-injected git_ref must be rejected");
+
+        let escape_err = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "diff",
+                    "cwd": repo.to_string_lossy().to_string(),
+                    "subpath": "../global/customizations.ldb"
+                }
+            }),
+            &mut state,
+        );
+        assert!(escape_err.is_err(), "Workspace-escaping subpath must be rejected");
+
+        drop(state);
+        let _ = fs::remove_dir_all(&tmp);
+    }

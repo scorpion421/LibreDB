@@ -64,6 +64,13 @@ pub struct SavingsMetrics {
     pub hook_symbol_shifts: u64,
     pub hook_baseline_tokens: u64,
     pub hook_emitted_tokens: u64,
+
+    #[serde(default)]
+    pub fold_calls: u64,
+    #[serde(default)]
+    pub fold_baseline_tokens: u64,
+    #[serde(default)]
+    pub fold_emitted_tokens: u64,
 }
 
 impl SavingsMetrics {
@@ -116,6 +123,12 @@ impl SavingsMetrics {
             .hook_baseline_tokens
             .saturating_add(rhs.hook_baseline_tokens);
         self.hook_emitted_tokens = self.hook_emitted_tokens.saturating_add(rhs.hook_emitted_tokens);
+
+        self.fold_calls = self.fold_calls.saturating_add(rhs.fold_calls);
+        self.fold_baseline_tokens = self
+            .fold_baseline_tokens
+            .saturating_add(rhs.fold_baseline_tokens);
+        self.fold_emitted_tokens = self.fold_emitted_tokens.saturating_add(rhs.fold_emitted_tokens);
     }
 
     pub fn max_merge(&self, rhs: &Self) -> Self {
@@ -154,6 +167,10 @@ impl SavingsMetrics {
             hook_symbol_shifts: self.hook_symbol_shifts.max(rhs.hook_symbol_shifts),
             hook_baseline_tokens: self.hook_baseline_tokens.max(rhs.hook_baseline_tokens),
             hook_emitted_tokens: self.hook_emitted_tokens.max(rhs.hook_emitted_tokens),
+
+            fold_calls: self.fold_calls.max(rhs.fold_calls),
+            fold_baseline_tokens: self.fold_baseline_tokens.max(rhs.fold_baseline_tokens),
+            fold_emitted_tokens: self.fold_emitted_tokens.max(rhs.fold_emitted_tokens),
         }
     }
 
@@ -164,6 +181,7 @@ impl SavingsMetrics {
             .saturating_add(self.pulse_baseline_tokens)
             .saturating_add(self.skill_baseline_tokens)
             .saturating_add(self.hook_baseline_tokens)
+            .saturating_add(self.fold_baseline_tokens)
     }
 
     pub fn total_emitted_tokens(&self) -> u64 {
@@ -173,6 +191,7 @@ impl SavingsMetrics {
             .saturating_add(self.pulse_emitted_tokens)
             .saturating_add(self.skill_emitted_tokens)
             .saturating_add(self.hook_emitted_tokens)
+            .saturating_add(self.fold_emitted_tokens)
     }
 
     pub fn net_tokens_saved(&self) -> u64 {
@@ -196,6 +215,10 @@ pub struct ProviderReportedUsage {
     pub planner_steps: u64,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub uncached_input_tokens: u64,
     pub output_tokens: u64,
 }
 
@@ -204,7 +227,22 @@ impl ProviderReportedUsage {
         self.planner_steps = self.planner_steps.saturating_add(rhs.planner_steps);
         self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(rhs.cache_read_tokens);
+        self.cache_creation_tokens = self
+            .cache_creation_tokens
+            .saturating_add(rhs.cache_creation_tokens);
+        self.uncached_input_tokens = self
+            .uncached_input_tokens
+            .saturating_add(rhs.uncached_input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+    }
+
+    pub fn cache_hit_pct(&self) -> f64 {
+        if self.input_tokens == 0 {
+            0.0
+        } else {
+            ((self.cache_read_tokens.min(self.input_tokens)) as f64 / self.input_tokens as f64)
+                * 100.0
+        }
     }
 }
 
@@ -231,6 +269,8 @@ pub struct SavingsReport {
     pub ledger_only_metrics: SavingsMetrics,
     pub transcript_only_metrics: SavingsMetrics,
     pub provider_reported_usage: ProviderReportedUsage,
+    #[serde(default)]
+    pub provider_cache_hit_percent: f64,
     pub per_day: BTreeMap<String, SavingsMetrics>,
 }
 
@@ -264,6 +304,10 @@ pub enum TelemetryEvent {
     },
     HookSymbolShift {
         reread_tokens_avoided: u64,
+    },
+    OutputFold {
+        baseline_tokens: u64,
+        emitted_tokens: u64,
     },
 }
 
@@ -332,6 +376,14 @@ impl TelemetryEvent {
             } => {
                 delta.hook_symbol_shifts = 1;
                 delta.hook_baseline_tokens = reread_tokens_avoided;
+            }
+            TelemetryEvent::OutputFold {
+                baseline_tokens,
+                emitted_tokens,
+            } => {
+                delta.fold_calls = 1;
+                delta.fold_baseline_tokens = baseline_tokens.max(emitted_tokens);
+                delta.fold_emitted_tokens = emitted_tokens;
             }
         }
         delta
@@ -608,6 +660,9 @@ pub fn build_savings_report(opts: &SavingsQueryOptions<'_>) -> SavingsReport {
         "all recorded sessions".to_owned()
     };
 
+    let provider_cache_hit_percent =
+        (scan_out.provider_usage.cache_hit_pct() * 10.0).round() / 10.0;
+
     SavingsReport {
         scope_label,
         token_estimation_method:
@@ -628,6 +683,7 @@ pub fn build_savings_report(opts: &SavingsQueryOptions<'_>) -> SavingsReport {
         ledger_only_metrics: ledger_only,
         transcript_only_metrics: transcript_only,
         provider_reported_usage: scan_out.provider_usage,
+        provider_cache_hit_percent,
         per_day,
     }
 }
@@ -976,13 +1032,33 @@ fn contains_path_boundary_ci(haystack: &[u8], needle_low: &[u8]) -> bool {
 }
 
 fn extract_u64_field(obj: &Value, keys: &[&str]) -> Option<u64> {
+    const DETAIL_CONTAINERS: [&str; 4] = [
+        "prompt_tokens_details",
+        "input_tokens_details",
+        "promptTokensDetails",
+        "inputTokensDetails",
+    ];
+    const USAGE_CONTAINERS: [&str; 4] = ["usage", "token_usage", "usageMetadata", "tokenUsage"];
+
     for &k in keys {
         if let Some(n) = obj.get(k).and_then(Value::as_u64) {
             return Some(n);
         }
-        for sub in ["usage", "token_usage", "usageMetadata", "tokenUsage"] {
-            if let Some(n) = obj.get(sub).and_then(|u| u.get(k)).and_then(Value::as_u64) {
+        for det in DETAIL_CONTAINERS {
+            if let Some(n) = obj.get(det).and_then(|d| d.get(k)).and_then(Value::as_u64) {
                 return Some(n);
+            }
+        }
+        for sub in USAGE_CONTAINERS {
+            if let Some(u) = obj.get(sub) {
+                if let Some(n) = u.get(k).and_then(Value::as_u64) {
+                    return Some(n);
+                }
+                for det in DETAIL_CONTAINERS {
+                    if let Some(n) = u.get(det).and_then(|d| d.get(k)).and_then(Value::as_u64) {
+                        return Some(n);
+                    }
+                }
             }
         }
     }
@@ -1059,7 +1135,9 @@ fn parse_single_transcript(
 
         if date_in_scope && step_type == "PLANNER_RESPONSE" {
             let in_tok = extract_u64_field(&val, &["input_tokens", "prompt_tokens", "promptTokenCount"]);
-            let cache_tok = extract_u64_field(
+            let anth_cache_read = extract_u64_field(&val, &["cache_read_input_tokens"]);
+            let anth_cache_create = extract_u64_field(&val, &["cache_creation_input_tokens"]);
+            let std_cache_read = extract_u64_field(
                 &val,
                 &[
                     "cache_read_tokens",
@@ -1070,16 +1148,45 @@ fn parse_single_transcript(
             );
             let out_tok = extract_u64_field(
                 &val,
-                &["output_tokens", "completion_tokens", "candidates_token_count", "candidatesTokenCount"],
+                &[
+                    "output_tokens",
+                    "completion_tokens",
+                    "candidates_token_count",
+                    "candidatesTokenCount",
+                ],
             );
-            if in_tok.is_some() || cache_tok.is_some() || out_tok.is_some() {
+            if in_tok.is_some()
+                || anth_cache_read.is_some()
+                || anth_cache_create.is_some()
+                || std_cache_read.is_some()
+                || out_tok.is_some()
+            {
+                let (step_total_in, step_cache_read, step_cache_create, step_uncached) =
+                    if (anth_cache_read.is_some() || anth_cache_create.is_some())
+                        && std_cache_read.is_none()
+                    {
+                        let unc = in_tok.unwrap_or(0);
+                        let cr = anth_cache_read.unwrap_or(0);
+                        let cc = anth_cache_create.unwrap_or(0);
+                        (unc.saturating_add(cr).saturating_add(cc), cr, cc, unc)
+                    } else {
+                        let cr = std_cache_read.unwrap_or(0);
+                        let tot = in_tok.unwrap_or(0).max(cr);
+                        let unc = tot.saturating_sub(cr);
+                        (tot, cr, 0, unc)
+                    };
                 local_provider.planner_steps += 1;
-                local_provider.input_tokens = local_provider
-                    .input_tokens
-                    .saturating_add(in_tok.unwrap_or(0));
+                local_provider.input_tokens =
+                    local_provider.input_tokens.saturating_add(step_total_in);
                 local_provider.cache_read_tokens = local_provider
                     .cache_read_tokens
-                    .saturating_add(cache_tok.unwrap_or(0));
+                    .saturating_add(step_cache_read);
+                local_provider.cache_creation_tokens = local_provider
+                    .cache_creation_tokens
+                    .saturating_add(step_cache_create);
+                local_provider.uncached_input_tokens = local_provider
+                    .uncached_input_tokens
+                    .saturating_add(step_uncached);
                 local_provider.output_tokens = local_provider
                     .output_tokens
                     .saturating_add(out_tok.unwrap_or(0));
@@ -1191,6 +1298,17 @@ fn parse_single_transcript(
                         bucket.pulse_emitted_tokens += em_t;
                         bucket.pulse_baseline_tokens += total_t.max(em_t + 350);
                     }
+                } else if let Some(rest) = line
+                    .strip_prefix("=== DIFF: ")
+                    .or_else(|| line.strip_prefix("=== FOLDED OUTPUT ("))
+                {
+                    if let Some((raw_t, em_t)) = parse_tilde_arrow_tokens(rest) {
+                        matched_any_step = true;
+                        let bucket = local_by_day.entry(ymd.to_owned()).or_default();
+                        bucket.fold_calls += 1;
+                        bucket.fold_baseline_tokens += raw_t.max(em_t);
+                        bucket.fold_emitted_tokens += em_t;
+                    }
                 }
             }
         }
@@ -1223,7 +1341,11 @@ fn parse_single_transcript(
 }
 
 fn parse_skeleton_header_tokens(rest: &str) -> Option<(u64, u64)> {
-    let (_, after_tilde) = rest.split_once(", ~")?;
+    parse_tilde_arrow_tokens(rest)
+}
+
+fn parse_tilde_arrow_tokens(rest: &str) -> Option<(u64, u64)> {
+    let (_, after_tilde) = rest.split_once(", ~").or_else(|| rest.split_once("| ~"))?;
     let (raw_s, after_arrow) = after_tilde.split_once(" -> ~")?;
     let skel_s = after_arrow.split_whitespace().next()?;
     let raw_t = raw_s.trim().parse::<u64>().ok()?;
@@ -1301,6 +1423,12 @@ pub fn format_savings_report(rep: &SavingsReport) -> String {
             m.skill_emitted_tokens,
         ),
         (
+            "Diff & Output Folding".to_owned(),
+            m.fold_calls,
+            m.fold_baseline_tokens,
+            m.fold_emitted_tokens,
+        ),
+        (
             format!(
                 "Hooks ({} dedup, {} sym shifts)",
                 m.hook_dedup_skipped_turns, m.hook_symbol_shifts
@@ -1345,9 +1473,26 @@ pub fn format_savings_report(rep: &SavingsReport) -> String {
     ));
     let p = &rep.provider_reported_usage;
     if p.planner_steps > 0 {
+        let hit_pct = p.cache_hit_pct();
+        let uncached = if p.uncached_input_tokens > 0 || p.input_tokens == 0 {
+            p.uncached_input_tokens
+        } else {
+            p.input_tokens.saturating_sub(p.cache_read_tokens)
+        };
+        let cache_create_suffix = if p.cache_creation_tokens > 0 {
+            format!(", cache_write={} tok", p.cache_creation_tokens)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "Provider-reported usage ({} planner steps): input={} tok, cache_read={} tok, output={} tok\n",
-            p.planner_steps, p.input_tokens, p.cache_read_tokens, p.output_tokens
+            "Provider-reported usage ({} planner steps): input={} tok (cache_read={} tok, uncached={} tok{}, cache_hit={:.1}%), output={} tok\n",
+            p.planner_steps,
+            p.input_tokens,
+            p.cache_read_tokens,
+            uncached,
+            cache_create_suffix,
+            hit_pct,
+            p.output_tokens
         ));
     } else {
         out.push_str("Provider-reported usage: none recorded in scanned transcripts\n");
@@ -1500,5 +1645,76 @@ mod tests {
             br#"{"content":"Workspace: /other_prefix/tmp/libredb_test/ws_alpha"}"#,
             &linux_logical
         ));
+    }
+
+    #[test]
+    fn provider_kv_cache_hit_rate_and_output_fold_telemetry_parse_all_providers() {
+        let tmp = env::temp_dir().join(format!("libredb_tel_kv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws_kv");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let brain_dir = tmp.join("brain");
+        let cid_logs = brain_dir
+            .join("cid-kv")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&cid_logs).unwrap();
+
+        let ws_slash = ws.to_string_lossy().replace('\\', "/");
+        let transcript = cid_logs.join("transcript.jsonl");
+        std::fs::write(
+            &transcript,
+            format!(
+                concat!(
+                    r#"{{"created_at":"2026-12-03T10:00:00Z","type":"USER_INPUT","content":"Workspace: {}"}}"#, "\n",
+                    r#"{{"created_at":"2026-12-03T10:01:00Z","type":"PLANNER_RESPONSE","usage":{{"prompt_tokens":10000,"prompt_tokens_details":{{"cached_tokens":8000}},"completion_tokens":400}},"content":"ok"}}"#, "\n",
+                    r#"{{"created_at":"2026-12-03T10:02:00Z","type":"PLANNER_RESPONSE","usage":{{"input_tokens":1000,"cache_read_input_tokens":7000,"cache_creation_input_tokens":2000,"output_tokens":300}},"content":"ok"}}"#, "\n",
+                    r#"{{"created_at":"2026-12-03T10:03:00Z","type":"TOOL_RESPONSE","content":"=== DIFF: working-tree (2 files, +12/-4, ~1800 -> ~220 tok, -87.8%) ==="}}"#, "\n",
+                    r#"{{"created_at":"2026-12-03T10:04:00Z","type":"TOOL_RESPONSE","content":"=== FOLDED OUTPUT (exit=0 | cargo | 210 -> 5 lines | ~2600 -> ~60 tok, -97.7%) ==="}}"#, "\n"
+                ),
+                ws_slash
+            ),
+        )
+        .unwrap();
+
+        let tel_ldb = tmp.join("telemetry.ldb");
+        record_workspace_event_at(
+            &tel_ldb,
+            "2026-12-03",
+            Some(&ws),
+            TelemetryEvent::OutputFold {
+                baseline_tokens: 1_800,
+                emitted_tokens: 220,
+            },
+        );
+
+        let rep = build_savings_report(&SavingsQueryOptions {
+            today_only: false,
+            days: None,
+            cid_filter: None,
+            project_filter: Some(&ws),
+            custom_brain_dir: Some(&brain_dir),
+            custom_telemetry_ldb: Some(&tel_ldb),
+        });
+        assert_eq!(rep.provider_reported_usage.planner_steps, 2);
+        // Step 1 (OpenAI/xAI): total=10000, cache_read=8000, uncached=2000
+        // Step 2 (Anthropic):  total=1000+7000+2000=10000, cache_read=7000, cache_create=2000, uncached=1000
+        assert_eq!(rep.provider_reported_usage.input_tokens, 20_000);
+        assert_eq!(rep.provider_reported_usage.cache_read_tokens, 15_000);
+        assert_eq!(rep.provider_reported_usage.cache_creation_tokens, 2_000);
+        assert_eq!(rep.provider_reported_usage.uncached_input_tokens, 3_000);
+        assert_eq!(rep.provider_reported_usage.output_tokens, 700);
+        assert_eq!(rep.provider_cache_hit_percent, 75.0);
+        assert_eq!(rep.metrics.fold_calls, 2);
+        assert_eq!(rep.metrics.fold_baseline_tokens, 4_400);
+        assert_eq!(rep.metrics.fold_emitted_tokens, 280);
+
+        let formatted = format_savings_report(&rep);
+        assert!(formatted.contains("Diff & Output Folding"));
+        assert!(formatted.contains("cache_hit=75.0%"));
+        assert!(formatted.contains("cache_write=2000 tok"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

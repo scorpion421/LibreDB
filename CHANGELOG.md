@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-03
+
+### Added
+- **Symbol-annotated compact Git diffs (`libredb diff`, `MCP` `libredb_code` `action="diff"`)**: Produces compact unified diffs annotated with enclosing function, struct, or class line ranges, omits noisy lockfile bodies, strips redundant Git boilerplate headers, blocks option-injected revisions, and redacts sensitive files (such as `.env`, `.pem`, `.key`, and `.ldb` files) automatically.
+- **Deterministic build and test output folding (`libredb fold`, `libredb run -- <cmd>`)**: Compresses verbose `Cargo`, `.NET`, `pytest`, `Node`/`TypeScript`, and generic command logs by stripping ANSI escapes and collapsing passing test or compiler progress lines while preserving full failure sections, diagnostics, file/line anchors, and exact child exit codes. `libredb run` validates every command against `LibreDB` guardrails before executing directly without a shell wrapper.
+- **Provider KV-cache hit-rate and folding telemetry (`libredb savings`)**: Extracts nested prompt-cache counters across OpenAI, xAI, Anthropic, and Gemini transcripts (`cache_read`, `uncached`, optional `cache_write`, and `cache_hit%`), and adds a dedicated `Diff & Output Folding` row so real token savings from `diff`, `fold`, and `run` appear alongside code-graph and hook metrics.
+- **One-time pre-compaction memory flush reminder (`PreInvocation` hook)**: Monitors transcript growth within the active compaction epoch and injects a single concise reminder once per epoch (configurable via `pre_compact_hint_kb`, default `384` KiB, `0` to disable) if no memory has been persisted yet, helping assistants save open decisions and task state before context compaction without disturbing prompt-cache stability on other turns.
+
+### Changed
+- **Reduced permanent prompt-prefix overhead (`MCP` `tools/list` schema, `AGENTS.md`)**: Slimmed verbose `MCP` tool schema descriptions while adding `diff` support, and condensed the personal `AGENTS.md` cross-platform UI checklist into the core anti-AI-slop rules with on-demand `libredb get-skill` references for `Windows Fluent 2`, `Android Material 3`, `Apple HIG`, and `Linux GNOME/KDE HIG`.
+
 ## [2.4.9] - 2026-12-03
 
 ### Fixed

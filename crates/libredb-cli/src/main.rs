@@ -8,6 +8,7 @@ mod hooks;
 mod installer;
 mod ipc;
 mod mcp;
+mod output_fold;
 mod security;
 mod telemetry;
 
@@ -199,6 +200,9 @@ Antigravity Cognitive & Code-Graph Commands:
   libredb impact [<db.ldb>] <symbol_query...> [--cwd <dir> | --project <dir>] [--json]
   libredb fim [<db.ldb>] [<source_file[:line]>] [--symbol <name> | --line <n>] [--pad <lines>] [--cwd <dir> | --project <dir>] [--db <db.ldb>] [--json]
   libredb grep | search <pattern> [<path>] [--cwd <dir> | --project <dir>] [--db <db.ldb>] [-i] [-F] [-w] [-n] [-C <lines>] [--ext <e1,e2>] [-m <max>] [--no-symbols] [--json]
+  libredb diff [<path...>] [--staged] [--ref <rev>] [--context <n>] [--max-lines <n>] [--no-symbols] [--cwd <dir> | --project <dir>] [--json]
+  libredb fold [<log_file>] [--max-lines <n>] [--exit-code <code>] [--cwd <dir> | --project <dir>] [--json]
+  libredb run [--max-lines <n>] [--cwd <dir> | --project <dir>] [--json] [--] <program> [args...]
   libredb batch <db.ldb> [--fact k=v]... [--decision Title::Body]... [--task key::title::status::prio]... [--snapshot <summary>]
   libredb handoff <db.ldb> <handoff_id> <task_key> <role> [--notes <text>]
   libredb learn-assoc <db.ldb> <cue_phrase> <target_id_1,target_id_2>
@@ -1880,6 +1884,224 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 println!("[Grep completed in {elapsed_ms:.2} ms]");
             }
         }
+        "diff" => {
+            let cli = CliSpec::new(
+                "diff",
+                "libredb diff [<path...>] [--staged] [--ref <rev>] [--context <n>] [--max-lines <n>] [--no-symbols] [--cwd <dir> | --project <dir>] [--json] [--global <customizations.ldb>]",
+            )
+            .positionals(0, None)
+            .allow_global()
+            .switches(&["--staged", "--cached", "--no-symbols", "--json"])
+            .values(&["--ref", "--context", "--max-lines", "--cwd"])
+            .alias("--project", "--cwd")
+            .parse(sub_args)?;
+            let t0 = Instant::now();
+            let ws_root = cli
+                .path_value("--cwd")
+                .or_else(|| env::current_dir().ok())
+                .ok_or("Unable to determine working directory for diff")?;
+            let glob_db = match cli.global_deref() {
+                Some(gp) => hooks::open_global_ldb(Some(gp)).ok(),
+                None => hooks::open_global_ldb_checked(None).ok().flatten(),
+            };
+            let protected = security::load_config_list(
+                glob_db.as_deref(),
+                None,
+                "security:protected_paths",
+            );
+            let max_lines = cli
+                .parse_value::<usize>("--max-lines")?
+                .unwrap_or(output_fold::DEFAULT_DIFF_MAX_LINES);
+            let opts = output_fold::CompactDiffOptions {
+                staged: cli.has_switch("--staged") || cli.has_switch("--cached"),
+                git_ref: cli.value("--ref").map(ToOwned::to_owned),
+                subpaths: cli.positionals.clone(),
+                max_lines,
+                context_lines: cli.parse_value::<usize>("--context")?.unwrap_or(1),
+                include_symbols: !cli.has_switch("--no-symbols"),
+            };
+            let report = output_fold::compute_compact_git_diff(&ws_root, &opts, &protected)?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let want_json = cli.has_switch("--json");
+            let rendered = if want_json {
+                serde_json::to_string_pretty(&report)?
+            } else {
+                output_fold::format_diff_report_compact(&report, opts.max_lines)
+            };
+            let emitted_tok = ((rendered.len() + 3) / 4) as u64;
+            let baseline_tok = ((report.raw_diff_bytes.saturating_add(3)) / 4) as u64;
+            telemetry::record_workspace_event(
+                &ws_root,
+                telemetry::TelemetryEvent::OutputFold {
+                    baseline_tokens: baseline_tok.max(emitted_tok),
+                    emitted_tokens: emitted_tok,
+                },
+            );
+            if want_json {
+                println!("{rendered}");
+            } else {
+                print!("{rendered}");
+                println!("[Diff completed in {elapsed_ms:.2} ms]");
+            }
+        }
+        "fold" => {
+            let cli = CliSpec::new(
+                "fold",
+                "libredb fold [<log_file>] [--max-lines <n>] [--exit-code <code>] [--cwd <dir> | --project <dir>] [--json]",
+            )
+            .positionals(0, Some(1))
+            .switches(&["--json"])
+            .values(&["--max-lines", "--exit-code", "--cwd"])
+            .alias("--project", "--cwd")
+            .parse(sub_args)?;
+            let max_lines = cli
+                .parse_value::<usize>("--max-lines")?
+                .unwrap_or(output_fold::DEFAULT_FOLD_MAX_LINES);
+            let exit_code = cli.parse_value::<i32>("--exit-code")?;
+            let raw_input = if let Some(log_path) = cli.positionals.first() {
+                let p = Path::new(log_path);
+                let mut f = std::fs::File::open(p)?;
+                let mut buf = Vec::new();
+                let mut limited =
+                    std::io::Read::take(&mut f, (output_fold::MAX_RAW_CAPTURE_BYTES + 1) as u64);
+                std::io::Read::read_to_end(&mut limited, &mut buf)?;
+                if buf.len() > output_fold::MAX_RAW_CAPTURE_BYTES {
+                    buf.truncate(output_fold::MAX_RAW_CAPTURE_BYTES);
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            } else {
+                let mut buf = Vec::new();
+                let stdin = std::io::stdin();
+                let mut limited = std::io::Read::take(
+                    stdin.lock(),
+                    (output_fold::MAX_RAW_CAPTURE_BYTES + 1) as u64,
+                );
+                std::io::Read::read_to_end(&mut limited, &mut buf)?;
+                if buf.len() > output_fold::MAX_RAW_CAPTURE_BYTES {
+                    buf.truncate(output_fold::MAX_RAW_CAPTURE_BYTES);
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            };
+            let report = output_fold::fold_cli_output(&raw_input, exit_code, max_lines);
+            let want_json = cli.has_switch("--json");
+            let rendered = if want_json {
+                serde_json::to_string_pretty(&report)?
+            } else {
+                output_fold::format_folded_output_compact(&report)
+            };
+            let ws_opt = cli.path_value("--cwd").or_else(|| env::current_dir().ok());
+            if let Some(ref ws_root) = ws_opt {
+                telemetry::record_workspace_event(
+                    ws_root,
+                    telemetry::TelemetryEvent::OutputFold {
+                        baseline_tokens: report.raw_tokens_est.max(report.emitted_tokens_est),
+                        emitted_tokens: report.emitted_tokens_est,
+                    },
+                );
+            }
+            if want_json {
+                println!("{rendered}");
+            } else {
+                print!("{rendered}");
+            }
+        }
+        "run" => {
+            let mut max_lines = output_fold::DEFAULT_FOLD_MAX_LINES;
+            let mut cwd_opt: Option<PathBuf> = None;
+            let mut want_json = false;
+            let mut i = 0usize;
+            while i < sub_args.len() {
+                let tok = sub_args[i].as_str();
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if tok == "--json" {
+                    want_json = true;
+                    i += 1;
+                    continue;
+                }
+                if tok == "--max-lines" {
+                    let val = sub_args
+                        .get(i + 1)
+                        .ok_or("Missing value for --max-lines in 'run'")?;
+                    max_lines = val
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid integer '{val}' for --max-lines"))?;
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = tok.strip_prefix("--max-lines=") {
+                    max_lines = val
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid integer '{val}' for --max-lines"))?;
+                    i += 1;
+                    continue;
+                }
+                if tok == "--cwd" || tok == "--project" {
+                    let val = sub_args
+                        .get(i + 1)
+                        .ok_or("Missing directory for --cwd/--project in 'run'")?;
+                    cwd_opt = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+                if let Some(val) = tok
+                    .strip_prefix("--cwd=")
+                    .or_else(|| tok.strip_prefix("--project="))
+                {
+                    cwd_opt = Some(PathBuf::from(val));
+                    i += 1;
+                    continue;
+                }
+                if tok == "-h" || tok == "--help" {
+                    println!(
+                        "Usage: libredb run [--max-lines <n>] [--cwd <dir> | --project <dir>] [--json] [--] <program> [args...]"
+                    );
+                    return Ok(());
+                }
+                if tok.starts_with('-') {
+                    return Err(format!(
+                        "Unknown flag '{tok}' before program in 'libredb run'; use '--' before child command arguments"
+                    )
+                    .into());
+                }
+                break;
+            }
+            if i >= sub_args.len() {
+                return Err(
+                    "Usage: libredb run [--max-lines <n>] [--cwd <dir> | --project <dir>] [--json] [--] <program> [args...]"
+                        .into(),
+                );
+            }
+            let program = &sub_args[i];
+            let child_args = &sub_args[i + 1..];
+            let (report, exit_code) =
+                output_fold::run_folded_command(program, child_args, cwd_opt.as_deref(), max_lines)?;
+            let rendered = if want_json {
+                serde_json::to_string_pretty(&report)?
+            } else {
+                output_fold::format_folded_output_compact(&report)
+            };
+            let ws_opt = cwd_opt.or_else(|| env::current_dir().ok());
+            if let Some(ref ws_root) = ws_opt {
+                telemetry::record_workspace_event(
+                    ws_root,
+                    telemetry::TelemetryEvent::OutputFold {
+                        baseline_tokens: report.raw_tokens_est.max(report.emitted_tokens_est),
+                        emitted_tokens: report.emitted_tokens_est,
+                    },
+                );
+            }
+            if want_json {
+                println!("{rendered}");
+            } else {
+                print!("{rendered}");
+            }
+            if exit_code != 0 {
+                process::exit(exit_code);
+            }
+        }
         "batch" => {
             let cli = CliSpec::new(
                 "batch",
@@ -3537,7 +3759,7 @@ pub(crate) fn modernize_global_db_with_options(
                 .with_pinned(true),
         )?;
 
-        let fluent_rule = "[Rule: windows-fluent-app-design | priority=100 | enforcement=CRITICAL]\nSummary: Mandatory native cross-platform UI/UX standard enforcing official Windows Fluent 2, Android Material 3, Apple iOS/macOS HIG, and Linux KDE/GNOME HIG design guidelines while banning AI-slop styling.\nFor every GUI across all platforms: (1) Ban AI-slop aesthetics - zero neon purple/cyan/rainbow gradients, zero oversized pill-heavy cards or glassmorphism blobs, zero gratuitous animations, zero heavy bold-all-over typography, and zero hardcoded hex palettes ignoring Light/Dark/Contrast system themes. (2) Windows (Fluent 2 & Best Practices): Segoe UI Variable (400/600 weights only), 8px/4px/2px radii, 4px grid, neutral layered surfaces + 1px borders, Mica/Acrylic, single system accent, >=4.5:1 contrast, epx DPI scaling, full keyboard/UIA accessibility (see 'libredb get-skill windows-app-design'). (3) Android (Material 3 & Mobile): Roboto Flex in sp (up to 200% scaling), dynamic/tonal surfaceContainer tiers + M3 shape scale (4dp..28dp), edge-to-edge WindowInsets, 48dp touch targets, adaptive Compact/Medium/Expanded navigation (NavigationBar/Rail/Drawer + ListDetailPaneScaffold), predictive back, TalkBack (see 'libredb get-skill android-app-design'). (4) Apple iOS/iPadOS & macOS (HIG): SF Pro with Dynamic Type & SF Symbols, semantic system colors + Vibrancy materials (reduceTransparency safe), iOS safe areas / 44pt touch / insetGrouped squircles / bottom TabView vs macOS 20-28pt density / translucent NavigationSplitView / unified toolbar / Menu Bar commands + Cmd+, Settings, VoiceOver (see 'libredb get-skill apple-hig-design'). (5) Linux Desktop (GNOME Libadwaita & KDE Kirigami HIG): semantic AdwStyleManager/@window_bg_color/@card_bg_color (12px/6px radii, AdwToolbarView, AdwNavigationSplitView, .boxed-list) and Kirigami.Theme/KColorScheme + Kirigami.Units (Simple by default, FormLayout, InlineMessage, Breeze palette), XDG portal dark/accent, Wayland fractional scaling, AT-SPI2 (see 'libredb get-skill linux-desktop-hig-design').";
+        let fluent_rule = "[Rule: windows-fluent-app-design | priority=100 | enforcement=CRITICAL]\nSummary: Mandatory native cross-platform UI/UX standard enforcing Windows Fluent 2, Android Material 3, Apple iOS/macOS HIG, and Linux GNOME/KDE HIG while banning AI-slop styling.\nAcross all GUIs and toolkits (WinUI, WPF, egui, Tauri, Compose, SwiftUI/AppKit, GTK4/Libadwaita, Kirigami/Qt6): (1) Ban AI-slop aesthetics - zero neon/rainbow gradients, zero oversized pill cards (>=16px) or glassmorphism blobs, zero gratuitous animations, zero bold-all-over typography, and zero hardcoded palettes overriding system Light/Dark/High-Contrast themes. (2) Before designing or styling any GUI, load the official platform checklist on demand via 'libredb get-skill <windows-app-design | android-app-design | apple-hig-design | linux-desktop-hig-design>'.";
         gdb.put(
             WriteRequest::new(NodeKind::Rule, fluent_rule.as_bytes().to_vec())
                 .with_key("rule:global::windows-fluent-app-design")

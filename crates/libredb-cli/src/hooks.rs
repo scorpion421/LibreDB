@@ -21,6 +21,24 @@ pub fn default_global_ldb_path() -> PathBuf {
 
 const MIN_VALID_LDB_BYTES: u64 = 8192;
 const MAX_HOOK_STDIN_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_PRE_COMPACT_HINT_KB: u64 = 384;
+
+fn max_cognitive_node_id(db: &LibreDb) -> u64 {
+    let mut max_id = 0u64;
+    for kind in [
+        NodeKind::Fact,
+        NodeKind::Decision,
+        NodeKind::Task,
+        NodeKind::Snapshot,
+    ] {
+        for (ino, _, _) in db.list_inodes(Some(kind), false) {
+            if ino.node_id > max_id {
+                max_id = ino.node_id;
+            }
+        }
+    }
+    max_id
+}
 
 fn read_bounded_hook_stdin() -> io::Result<(String, bool)> {
     let mut buf = Vec::with_capacity(4096);
@@ -818,13 +836,76 @@ fn evaluate_pre_invocation_payload_inner(
     let mut had_prior_cursor = false;
     if let Some(ref cid) = cid_opt {
         let proj_cur_key = format!("sys::pre_inv_dedup::{cid}");
+        let mut prior_hint_epoch: u32 = 0;
         if let Ok(cur_rec) = proj_db.get_by_key(NodeKind::TranscriptCursor, &proj_cur_key) {
             had_prior_cursor = true;
             if let Ok(cur_json) = serde_json::from_slice::<Value>(&cur_rec.payload) {
+                prior_hint_epoch = cur_json
+                    .get("pre_compact_hint_epoch")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
                 if !has_sealed_reflex_for_error
                     && cur_json.get("dedup_token").and_then(Value::as_str)
                         == Some(dedup_token.as_str())
                 {
+                    if transcript_opt.is_some() {
+                        let hint_kb = crate::security::load_u64_config(
+                            ensure_global_db().ok().flatten().as_deref(),
+                            Some(&proj_db),
+                            "pre_compact_hint_kb",
+                            DEFAULT_PRE_COMPACT_HINT_KB,
+                        );
+                        let hydrated_max_cog_id = cur_json
+                            .get("hydrated_max_cog_id")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(u64::MAX);
+                        let grown_bytes =
+                            libredb_cognitive::transcript_epoch_bytes_grown(&proj_db, cid);
+                        if hint_kb > 0
+                            && prior_hint_epoch < epoch
+                            && grown_bytes >= hint_kb.saturating_mul(1024)
+                            && max_cognitive_node_id(&proj_db) <= hydrated_max_cog_id
+                        {
+                            let updated_cur = json!({
+                                "conversation_id": cid,
+                                "epoch_count": epoch,
+                                "dedup_token": dedup_token,
+                                "inferred_workspace": ws_key,
+                                "hydrated_max_cog_id": hydrated_max_cog_id,
+                                "pre_compact_hint_epoch": epoch,
+                            });
+                            if let Ok(bytes) = serde_json::to_vec(&updated_cur) {
+                                let _ = proj_db.put(
+                                    WriteRequest::new(NodeKind::TranscriptCursor, bytes)
+                                        .with_key(proj_cur_key)
+                                        .with_importance(64),
+                                );
+                            }
+                            let grown_kb = grown_bytes / 1024;
+                            let hint = format!(
+                                "[LibreDB Pre-Compact] Transcript grew to {grown_kb} KiB in epoch {epoch} with no memory write yet; persist open architectural decisions or task state via libredb_memorize before compaction."
+                            );
+                            let emitted_tok = ((hint.len() + 3) / 4) as u64;
+                            let evt = crate::telemetry::TelemetryEvent::HookHydration {
+                                dedup_skipped: true,
+                                baseline_tokens: 420,
+                                emitted_tokens: emitted_tok,
+                            };
+                            if let Some(ref root) = ws_root {
+                                crate::telemetry::record_workspace_event(root, evt);
+                            } else {
+                                crate::telemetry::record_event(evt);
+                            }
+                            return Ok(json!({
+                                "injectSteps": [{
+                                    "systemMessage": {
+                                        "systemMessage": hint
+                                    }
+                                }]
+                            }));
+                        }
+                    }
+
                     let evt = crate::telemetry::TelemetryEvent::HookHydration {
                         dedup_skipped: true,
                         baseline_tokens: 420,
@@ -844,6 +925,8 @@ fn evaluate_pre_invocation_payload_inner(
             "epoch_count": epoch,
             "dedup_token": dedup_token,
             "inferred_workspace": ws_key,
+            "hydrated_max_cog_id": max_cognitive_node_id(&proj_db),
+            "pre_compact_hint_epoch": prior_hint_epoch,
         });
         if let Ok(bytes) = serde_json::to_vec(&next_cur) {
             let _ = proj_db.put(
@@ -4148,6 +4231,172 @@ fn unique_end() {
             Some("Check snake case last_user_input field".to_owned())
         );
 
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn pre_compact_hint_fires_once_suppresses_after_memorize_and_rearms_on_new_epoch() {
+        use libredb_core::{LibreDb, NodeKind, WriteRequest};
+        use std::path::Path;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("libredb_pre_compact_{}_{}", std::process::id(), nanos));
+        let ws = base_dir.join("proj");
+        let agents_dir = ws.join(".agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+
+        let global_path = base_dir.join("customizations.ldb");
+        let gdb = LibreDb::open(&global_path).unwrap();
+        let proj_path = agents_dir.join("memory.ldb");
+        let pdb = LibreDb::open(&proj_path).unwrap();
+        pdb.put(
+            WriteRequest::new(NodeKind::Fact, b"active_version = 2.5.0".to_vec())
+                .with_key("active_version")
+                .with_importance(200),
+        )
+        .unwrap();
+        pdb.put(
+            WriteRequest::new(NodeKind::Config, b"4".to_vec())
+                .with_key("pre_compact_hint_kb")
+                .with_importance(200),
+        )
+        .unwrap();
+        crate::security::seal_workspace_memory(&gdb, &pdb, &ws).unwrap();
+
+        let transcript = base_dir.join("transcript_a.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"USER_INPUT\",\"content\":\"turn 1 short\"}\n",
+        )
+        .unwrap();
+
+        let make_payload = |cid: &str, tp: &Path| {
+            json!({
+                "conversationId": cid,
+                "transcriptPath": tp.to_string_lossy(),
+                "workspacePaths": [ws.to_string_lossy()],
+                "lastUserInput": "continue"
+            })
+        };
+
+        // Turn 1: full hydration
+        let r1 = super::evaluate_pre_invocation_payload(&make_payload("cid-a", &transcript), Some(&global_path)).unwrap();
+        let m1 = r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(m1.contains("PROJECT MEMORY CONTEXT"), "Turn 1 must hydrate: {r1}");
+
+        // Grow transcript past 4 KiB without memorizing -> Turn 2 fires 1-line Pre-Compact hint
+        let mut big = fs::read_to_string(&transcript).unwrap();
+        for i in 0..45 {
+            big.push_str(&format!(
+                "{{\"type\":\"TOOL_RESPONSE\",\"content\":\"line {i}: {}\"}}\n",
+                "x".repeat(120)
+            ));
+        }
+        fs::write(&transcript, &big).unwrap();
+
+        let r2 = super::evaluate_pre_invocation_payload(&make_payload("cid-a", &transcript), Some(&global_path)).unwrap();
+        let m2 = r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            m2.contains("[LibreDB Pre-Compact]") && !m2.contains("PROJECT MEMORY CONTEXT"),
+            "Turn 2 must emit only compact Pre-Compact hint: {r2}"
+        );
+
+        // Turn 3 in same epoch: must NOT repeat hint
+        let r3 = super::evaluate_pre_invocation_payload(&make_payload("cid-a", &transcript), Some(&global_path)).unwrap();
+        assert_eq!(r3["injectSteps"].as_array().unwrap().len(), 0, "Turn 3 must not repeat: {r3}");
+
+        // Compaction checkpoint starts epoch 2 -> Turn 4 re-hydrates epoch 2
+        big.push_str("{\"type\":\"CHECKPOINT\",\"content\":\"compacted\"}\n");
+        fs::write(&transcript, &big).unwrap();
+        let r4 = super::evaluate_pre_invocation_payload(&make_payload("cid-a", &transcript), Some(&global_path)).unwrap();
+        let m4 = r4["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(m4.contains("PROJECT MEMORY CONTEXT"), "Epoch 2 turn 1 must re-hydrate: {r4}");
+
+        // Grow > 4 KiB in epoch 2 -> hint re-arms and fires once for epoch 2
+        for i in 0..45 {
+            big.push_str(&format!(
+                "{{\"type\":\"TOOL_RESPONSE\",\"content\":\"ep2 line {i}: {}\"}}\n",
+                "y".repeat(120)
+            ));
+        }
+        fs::write(&transcript, &big).unwrap();
+        let r5 = super::evaluate_pre_invocation_payload(&make_payload("cid-a", &transcript), Some(&global_path)).unwrap();
+        let m5 = r5["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            m5.contains("[LibreDB Pre-Compact]") && m5.contains("epoch 2"),
+            "Epoch 2 must re-arm Pre-Compact hint: {r5}"
+        );
+
+        // Conversation B: memorizing after Turn 1 suppresses the Pre-Compact hint
+        let transcript_b = base_dir.join("transcript_b.jsonl");
+        fs::write(
+            &transcript_b,
+            "{\"type\":\"USER_INPUT\",\"content\":\"turn 1 short\"}\n",
+        )
+        .unwrap();
+        let rb1 = super::evaluate_pre_invocation_payload(&make_payload("cid-b", &transcript_b), Some(&global_path)).unwrap();
+        assert!(rb1["injectSteps"].as_array().unwrap().len() == 1);
+
+        let mut spec = libredb_cognitive::AtomicBatchSpec::default();
+        spec.facts
+            .push(("persisted_note".to_owned(), "saved in epoch 1".to_owned()));
+        libredb_cognitive::execute_atomic_batch(&pdb, &spec).unwrap();
+        crate::security::seal_workspace_memory(&gdb, &pdb, &ws).unwrap();
+
+        let mut big_b = fs::read_to_string(&transcript_b).unwrap();
+        for i in 0..45 {
+            big_b.push_str(&format!(
+                "{{\"type\":\"TOOL_RESPONSE\",\"content\":\"b line {i}: {}\"}}\n",
+                "z".repeat(120)
+            ));
+        }
+        fs::write(&transcript_b, &big_b).unwrap();
+        let rb2 = super::evaluate_pre_invocation_payload(&make_payload("cid-b", &transcript_b), Some(&global_path)).unwrap();
+        assert_eq!(
+            rb2["injectSteps"].as_array().unwrap().len(),
+            0,
+            "Memorizing after Turn 1 must suppress Pre-Compact hint: {rb2}"
+        );
+
+        // Disable via pre_compact_hint_kb = 0
+        pdb.put(
+            WriteRequest::new(NodeKind::Config, b"0".to_vec())
+                .with_key("pre_compact_hint_kb")
+                .with_importance(200),
+        )
+        .unwrap();
+        crate::security::seal_workspace_memory(&gdb, &pdb, &ws).unwrap();
+        let transcript_c = base_dir.join("transcript_c.jsonl");
+        fs::write(
+            &transcript_c,
+            "{\"type\":\"USER_INPUT\",\"content\":\"turn 1 short\"}\n",
+        )
+        .unwrap();
+        let _ = super::evaluate_pre_invocation_payload(&make_payload("cid-c", &transcript_c), Some(&global_path)).unwrap();
+        fs::write(&transcript_c, &big_b).unwrap();
+        let rc2 = super::evaluate_pre_invocation_payload(&make_payload("cid-c", &transcript_c), Some(&global_path)).unwrap();
+        assert_eq!(
+            rc2["injectSteps"].as_array().unwrap().len(),
+            0,
+            "Setting pre_compact_hint_kb=0 must disable Pre-Compact hint: {rc2}"
+        );
+
+        drop(pdb);
+        drop(gdb);
         let _ = fs::remove_dir_all(&base_dir);
     }
 }

@@ -12,6 +12,8 @@ use std::path::Path;
 pub struct TranscriptEpochState {
     pub conversation_id: String,
     pub last_byte_offset: u64,
+    #[serde(default)]
+    pub epoch_start_byte_offset: u64,
     pub checkpoint_count: u32,
     /// `1 + checkpoint_count` - increments automatically whenever Antigravity compacts context!
     pub active_epoch: u32,
@@ -57,6 +59,7 @@ pub fn sync_transcript_epoch(
         Err(LibreDbError::KeyNotFound { .. }) => TranscriptEpochState {
             conversation_id: conversation_id.to_owned(),
             last_byte_offset: 0,
+            epoch_start_byte_offset: 0,
             checkpoint_count: 0,
             active_epoch: 1,
         },
@@ -72,6 +75,7 @@ pub fn sync_transcript_epoch(
     if file_len < state.last_byte_offset {
         // Transcript was truncated/recreated; reset offset safely.
         state.last_byte_offset = 0;
+        state.epoch_start_byte_offset = 0;
         state.checkpoint_count = 0;
     }
 
@@ -85,9 +89,13 @@ pub fn sync_transcript_epoch(
     let delta_str = String::from_utf8_lossy(&delta_bytes);
 
     let mut added_checkpoints = 0u32;
-    for line in delta_str.lines() {
+    let mut cursor_offset = state.last_byte_offset;
+    for raw_line in delta_str.split_inclusive('\n') {
+        cursor_offset = cursor_offset.saturating_add(raw_line.len() as u64);
+        let line = raw_line.trim_end_matches(['\r', '\n']);
         if is_compaction_checkpoint_line(line) {
             added_checkpoints += 1;
+            state.epoch_start_byte_offset = cursor_offset;
         }
     }
 
@@ -104,6 +112,21 @@ pub fn sync_transcript_epoch(
     }
 
     Ok(state.active_epoch)
+}
+
+/// Returns the number of bytes appended to `transcript.jsonl` since the current compaction
+/// epoch began (`0` if no cursor exists yet).
+pub fn transcript_epoch_bytes_grown(db: &LibreDb, conversation_id: &str) -> u64 {
+    let cursor_key = format!("sys::transcript_epoch::{conversation_id}");
+    let Ok(rec) = db.get_by_key(NodeKind::TranscriptCursor, &cursor_key) else {
+        return 0;
+    };
+    let Ok(state) = serde_json::from_slice::<TranscriptEpochState>(&rec.payload) else {
+        return 0;
+    };
+    state
+        .last_byte_offset
+        .saturating_sub(state.epoch_start_byte_offset)
 }
 
 /// Structured task record stored natively as `NodeKind::Task`.

@@ -476,7 +476,6 @@ pub fn sanitize_git_ref_for_prompt(raw_ref: &str) -> String {
 /// authorized in `global_db` (`trust:allowed::<ws>`) AND passes `is_workspace_memory_trusted`
 /// (`CVE-2022-24765`). Never trusts spoofable `USERNAME`/`USER` path substrings or unapproved
 /// directories outside `$HOME` that merely lack `.agents/`.
-#[cfg(any(feature = "git-automation", test))]
 pub fn is_safe_auto_git_dir(global_db: Option<&LibreDb>, project_root: &Path) -> bool {
     let Some(canon_root) = canonicalize_with_missing_tail(project_root) else {
         return false;
