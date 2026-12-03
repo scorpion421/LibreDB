@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.9] - 2026-12-03
+
+### Fixed
+- **Windows UAC `os error 740` fix in `libredb update`**: Renamed the self-updater staging binary from `.libredb_update_*.exe` to `.libredb_stage_*.exe` to avoid triggering Windows UAC Installer Detection heuristics, and embedded a standard `asInvoker` Windows application manifest into `libredb.exe` so existing installations running `libredb update` can upgrade directly without administrator elevation prompts.
+
 ## [2.4.8] - 2026-12-02
 
 ### Added

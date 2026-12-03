@@ -1676,6 +1676,13 @@ fn pick_writable_staging_dir(home_dir: &Path, fallback_drive: Option<&Path>) -> 
     Err("Could not find a writable directory to stage LibreDB update binary.".to_owned())
 }
 
+fn format_staged_update_filename(pid: u32, nanos: u128, is_windows: bool) -> String {
+    let ext = if is_windows { ".exe" } else { "" };
+    // Avoid Windows UAC Installer Detection keywords ("update", "install", "setup", "patch")
+    // in staged binary filenames so CreateProcess never fails with ERROR_ELEVATION_REQUIRED (740).
+    format!(".libredb_stage_{pid}_{nanos}{ext}")
+}
+
 pub fn execute_update_command(opts: &UpdateOptions) -> Result<UpdateReport, String> {
     let repo = validate_github_repo(opts.repo.as_deref().unwrap_or(DEFAULT_GITHUB_REPO))?;
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
@@ -1732,10 +1739,10 @@ pub fn execute_update_command(opts: &UpdateOptions) -> Result<UpdateReport, Stri
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let staged_path = stage_dir.join(format!(
-        ".libredb_update_{}_{nanos}{ext}",
-        std::process::id()
+    let staged_path = stage_dir.join(format_staged_update_filename(
+        std::process::id(),
+        nanos,
+        cfg!(windows),
     ));
     let _cleanup = StagingCleanupGuard::new(staged_path.clone());
 
@@ -2061,5 +2068,23 @@ mod tests {
         }))
         .unwrap();
         assert!(parse_and_select_release_asset(&evil, "scorpion421/LibreDB", "windows", "x86_64").is_err());
+    }
+
+    #[test]
+    fn staged_update_filename_avoids_windows_uac_installer_detection_keywords() {
+        let win_name = format_staged_update_filename(1234, 987654321, true);
+        assert!(win_name.starts_with(".libredb_stage_"));
+        assert!(win_name.ends_with(".exe"));
+        let win_low = win_name.to_ascii_lowercase();
+        for kw in ["update", "install", "setup", "patch"] {
+            assert!(
+                !win_low.contains(kw),
+                "Staged Windows executable '{win_name}' must not contain UAC trigger keyword '{kw}'"
+            );
+        }
+
+        let lin_name = format_staged_update_filename(1234, 987654321, false);
+        assert!(lin_name.starts_with(".libredb_stage_"));
+        assert!(!lin_name.ends_with(".exe"));
     }
 }
