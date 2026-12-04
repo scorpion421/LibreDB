@@ -567,7 +567,9 @@ pub struct SavingsQueryOptions<'a> {
 }
 
 pub fn build_savings_report(opts: &SavingsQueryOptions<'_>) -> SavingsReport {
-    let date_window = DateWindow::from_options(opts.today_only, opts.days);
+    let today_only = opts.today_only || opts.days == Some(0);
+    let effective_days = opts.days.filter(|&d| d > 0);
+    let date_window = DateWindow::from_options(today_only, effective_days);
     let mut ledger_by_day: BTreeMap<String, SavingsMetrics> = BTreeMap::new();
 
     if opts.cid_filter.is_none() {
@@ -648,16 +650,16 @@ pub fn build_savings_report(opts: &SavingsQueryOptions<'_>) -> SavingsReport {
     let scope_label = if let Some(cid) = opts.cid_filter {
         format!("conversation:{cid}")
     } else if let Some(p) = opts.project_filter {
-        if opts.today_only {
+        if today_only {
             format!("project:{} (today {})", p.display(), current_utc_date_ymd())
-        } else if let Some(d) = opts.days {
+        } else if let Some(d) = effective_days {
             format!("project:{} (last {d} days)", p.display())
         } else {
             format!("project:{}", p.display())
         }
-    } else if opts.today_only {
+    } else if today_only {
         format!("today ({})", current_utc_date_ymd())
-    } else if let Some(d) = opts.days {
+    } else if let Some(d) = effective_days {
         format!("last {d} days")
     } else {
         "all recorded sessions".to_owned()
@@ -1085,6 +1087,148 @@ fn normalize_kv_cache_model_family(raw: &str) -> Option<String> {
     Some(lower)
 }
 
+fn extract_shell_command_from_tool_call(tc: &Value) -> Option<String> {
+    let name = tc
+        .get("name")
+        .or_else(|| tc.get("tool_name"))
+        .and_then(Value::as_str)?;
+    if !matches!(
+        name,
+        "run_command" | "bash" | "execute_command" | "shell" | "terminal"
+    ) {
+        return None;
+    }
+    let args_val = tc.get("args").or_else(|| tc.get("arguments"))?;
+    let extract_from_map = |map: &serde_json::Map<String, Value>| -> Option<String> {
+        let raw = map
+            .get("CommandLine")
+            .or_else(|| map.get("command"))
+            .or_else(|| map.get("cmd"))
+            .and_then(Value::as_str)?;
+        if raw.starts_with('"') && raw.ends_with('"') {
+            if let Ok(unescaped) = serde_json::from_str::<String>(raw) {
+                return Some(unescaped);
+            }
+        }
+        Some(raw.to_owned())
+    };
+    match args_val {
+        Value::Object(map) => extract_from_map(map),
+        Value::String(s) => {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(s) {
+                extract_from_map(&map)
+            } else {
+                Some(s.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_libredb_binary_token(tok: &str) -> bool {
+    let cleaned = tok.trim_matches(|c| c == '"' || c == '\'');
+    let base = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+    base.eq_ignore_ascii_case("libredb") || base.eq_ignore_ascii_case("libredb.exe")
+}
+
+fn count_cli_skill_slice_invocations_in_command(cmd: &str) -> u64 {
+    let mut count = 0u64;
+    for line in cmd.lines() {
+        for seg in line.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split(';')) {
+            for pipe_seg in seg.split('|') {
+                let raw_tokens: Vec<&str> = pipe_seg.split_whitespace().collect();
+                let mut idx = 0usize;
+                while idx < raw_tokens.len() {
+                    let t = raw_tokens[idx];
+                    if t == "&" || t == "sudo" || t == "env" {
+                        idx += 1;
+                        continue;
+                    }
+                    if t.starts_with("$env:") || (t.contains('=') && !t.starts_with('-')) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if idx + 1 >= raw_tokens.len() {
+                    continue;
+                }
+                if !is_libredb_binary_token(raw_tokens[idx]) {
+                    continue;
+                }
+                let sub = raw_tokens[idx + 1].trim_matches(|c| c == '"' || c == '\'');
+                if sub == "slice-skill" {
+                    count += 1;
+                } else if sub == "get-skill" {
+                    let has_slice_flag = raw_tokens[idx + 2..].iter().any(|arg| {
+                        let a = arg.trim_matches(|c| c == '"' || c == '\'');
+                        a == "--section"
+                            || a == "--query"
+                            || a.starts_with("--section=")
+                            || a.starts_with("--query=")
+                    });
+                    if has_slice_flag {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn count_cli_skill_slice_invocations_in_step(val: &Value) -> u64 {
+    let Some(tc_val) = val.get("tool_calls") else {
+        return 0;
+    };
+    match tc_val {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(extract_shell_command_from_tool_call)
+            .map(|c| count_cli_skill_slice_invocations_in_command(&c))
+            .sum(),
+        Value::Object(_) => extract_shell_command_from_tool_call(tc_val)
+            .map(|c| count_cli_skill_slice_invocations_in_command(&c))
+            .unwrap_or(0),
+        Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                match parsed {
+                    Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(|v| extract_shell_command_from_tool_call(v))
+                        .map(|c| count_cli_skill_slice_invocations_in_command(&c))
+                        .sum(),
+                    Value::Object(_) => extract_shell_command_from_tool_call(&parsed)
+                        .map(|c| count_cli_skill_slice_invocations_in_command(&c))
+                        .unwrap_or(0),
+                    _ => 0,
+                }
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_skill_section_header(rest: &str) -> Option<(&str, u64, u64)> {
+    // Format: `<idx>/<total>]: <skill>::<sec> (score=..., ~<em_tok> of <full_tok> tok) ===`
+    let (_, after_bracket) = rest.split_once("]: ")?;
+    let (key_part, after_tilde) = after_bracket.split_once("~")?;
+    let skill_name = key_part
+        .split("::")
+        .next()
+        .unwrap_or(key_part)
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    let (em_s, after_of) = after_tilde.split_once(" of ")?;
+    let full_s = after_of.split_whitespace().next()?;
+    let em_tok = em_s.trim().parse::<u64>().ok()?;
+    let full_tok = full_s.trim().parse::<u64>().ok()?;
+    Some((skill_name, em_tok, full_tok))
+}
+
 fn parse_single_transcript(
     t_path: &Path,
     date_window: Option<&DateWindow>,
@@ -1103,6 +1247,7 @@ fn parse_single_transcript(
     let mut local_by_day: BTreeMap<String, SavingsMetrics> = BTreeMap::new();
     let mut local_provider = ProviderReportedUsage::default();
     let mut last_model_family: Option<String> = None;
+    let mut pending_skill_slices: Option<(String, u64)> = None;
     let mut matched_any_step = false;
     let mut active_hydration_tok_in_epoch: Option<(String, u64)> = None;
     let mut bytes_consumed: u64 = 0;
@@ -1155,6 +1300,15 @@ fn parse_single_transcript(
         let content = val.get("content").and_then(Value::as_str).unwrap_or("");
 
         if step_type == "PLANNER_RESPONSE" {
+            if let Some((prev_ymd, rem)) = pending_skill_slices.take() {
+                if rem > 0 {
+                    matched_any_step = true;
+                    let bucket = local_by_day.entry(prev_ymd).or_default();
+                    bucket.skill_slice_calls += rem;
+                    bucket.skill_baseline_tokens += 2_200u64.saturating_mul(rem);
+                    bucket.skill_emitted_tokens += 320u64.saturating_mul(rem);
+                }
+            }
             let raw_model = val
                 .get("model")
                 .or_else(|| val.get("model_name"))
@@ -1172,13 +1326,22 @@ fn parse_single_transcript(
         }
 
         if date_in_scope && step_type == "PLANNER_RESPONSE" {
-            let in_tok = extract_u64_field(&val, &["input_tokens", "prompt_tokens", "promptTokenCount"]);
-            let anth_cache_read = extract_u64_field(&val, &["cache_read_input_tokens"]);
-            let anth_cache_create = extract_u64_field(&val, &["cache_creation_input_tokens"]);
-            let std_cache_read = extract_u64_field(
+            let cli_skill_calls = count_cli_skill_slice_invocations_in_step(&val);
+            if cli_skill_calls > 0 {
+                pending_skill_slices = Some((ymd.to_owned(), cli_skill_calls));
+            }
+            let additive_in_tok = extract_u64_field(&val, &["input_tokens"]);
+            let inclusive_in_tok =
+                extract_u64_field(&val, &["prompt_tokens", "promptTokenCount"]);
+            let additive_cache_read =
+                extract_u64_field(&val, &["cache_read_tokens", "cache_read_input_tokens"]);
+            let additive_cache_create = extract_u64_field(
+                &val,
+                &["cache_creation_tokens", "cache_creation_input_tokens"],
+            );
+            let inclusive_cache_read = extract_u64_field(
                 &val,
                 &[
-                    "cache_read_tokens",
                     "cached_tokens",
                     "cached_content_token_count",
                     "cachedContentTokenCount",
@@ -1193,25 +1356,34 @@ fn parse_single_transcript(
                     "candidatesTokenCount",
                 ],
             );
-            if in_tok.is_some()
-                || anth_cache_read.is_some()
-                || anth_cache_create.is_some()
-                || std_cache_read.is_some()
+            if additive_in_tok.is_some()
+                || inclusive_in_tok.is_some()
+                || additive_cache_read.is_some()
+                || additive_cache_create.is_some()
+                || inclusive_cache_read.is_some()
                 || out_tok.is_some()
             {
                 let (step_total_in, step_cache_read, step_cache_create, step_uncached) =
-                    if (anth_cache_read.is_some() || anth_cache_create.is_some())
-                        && std_cache_read.is_none()
+                    if inclusive_cache_read.is_some()
+                        && additive_cache_read.is_none()
+                        && additive_cache_create.is_none()
                     {
-                        let unc = in_tok.unwrap_or(0);
-                        let cr = anth_cache_read.unwrap_or(0);
-                        let cc = anth_cache_create.unwrap_or(0);
-                        (unc.saturating_add(cr).saturating_add(cc), cr, cc, unc)
-                    } else {
-                        let cr = std_cache_read.unwrap_or(0);
-                        let tot = in_tok.unwrap_or(0).max(cr);
+                        let cr = inclusive_cache_read.unwrap_or(0);
+                        let raw_in = inclusive_in_tok.or(additive_in_tok).unwrap_or(0);
+                        let tot = raw_in.max(cr);
                         let unc = tot.saturating_sub(cr);
                         (tot, cr, 0, unc)
+                    } else if inclusive_in_tok.is_some() && additive_in_tok.is_none() {
+                        let cr = additive_cache_read.or(inclusive_cache_read).unwrap_or(0);
+                        let cc = additive_cache_create.unwrap_or(0);
+                        let tot = inclusive_in_tok.unwrap_or(0).max(cr.saturating_add(cc));
+                        let unc = tot.saturating_sub(cr).saturating_sub(cc);
+                        (tot, cr, cc, unc)
+                    } else {
+                        let unc = additive_in_tok.unwrap_or(0);
+                        let cr = additive_cache_read.unwrap_or(0);
+                        let cc = additive_cache_create.unwrap_or(0);
+                        (unc.saturating_add(cr).saturating_add(cc), cr, cc, unc)
                     };
                 local_provider.planner_steps += 1;
                 local_provider.input_tokens =
@@ -1267,10 +1439,14 @@ fn parse_single_transcript(
             continue;
         }
 
-        if !content.is_empty() {
+        if !content.is_empty() && step_type != "USER_INPUT" && step_type != "PLANNER_RESPONSE" {
             let mut seen_fim_in_step = false;
             let mut seen_fim_files_in_step: HashSet<String> = HashSet::new();
             let mut seen_impact_in_step = false;
+            let mut seen_skill_header_in_step = false;
+            let mut seen_skill_names_in_step: HashSet<String> = HashSet::new();
+            let mut skill_em_in_step = 0u64;
+            let mut skill_base_in_step = 0u64;
             for line in content.lines() {
                 if let Some(rest) = line.strip_prefix("=== SKELETON: ") {
                     if let Some((raw_t, skel_t)) = parse_skeleton_header_tokens(rest) {
@@ -1347,20 +1523,36 @@ fn parse_single_transcript(
                         bucket.fold_baseline_tokens += raw_t.max(em_t);
                         bucket.fold_emitted_tokens += em_t;
                     }
+                } else if let Some(rest) = line.strip_prefix("=== SKILL SECTION [") {
+                    if let Some((skill_name, em_t, full_t)) = parse_skill_section_header(rest) {
+                        seen_skill_header_in_step = true;
+                        skill_em_in_step = skill_em_in_step.saturating_add(em_t);
+                        if seen_skill_names_in_step.insert(skill_name.to_owned()) {
+                            skill_base_in_step = skill_base_in_step.saturating_add(full_t);
+                        }
+                    }
+                }
+            }
+            if seen_skill_header_in_step {
+                matched_any_step = true;
+                let bucket = local_by_day.entry(ymd.to_owned()).or_default();
+                bucket.skill_slice_calls += 1;
+                bucket.skill_baseline_tokens += skill_base_in_step.max(skill_em_in_step);
+                bucket.skill_emitted_tokens += skill_em_in_step;
+                if let Some((_, ref mut rem)) = pending_skill_slices {
+                    *rem = rem.saturating_sub(1);
                 }
             }
         }
+    }
 
-        // CLI `get-skill --section` / `get-skill --query` / `slice-skill` progressive disclosure calls in `tool_calls`
-        if (trimmed.contains("get-skill")
-            && (trimmed.contains("--section") || trimmed.contains("--query")))
-            || trimmed.contains("slice-skill")
-        {
+    if let Some((prev_ymd, rem)) = pending_skill_slices.take() {
+        if rem > 0 {
             matched_any_step = true;
-            let bucket = local_by_day.entry(ymd.to_owned()).or_default();
-            bucket.skill_slice_calls += 1;
-            bucket.skill_baseline_tokens += 2_200;
-            bucket.skill_emitted_tokens += 320;
+            let bucket = local_by_day.entry(prev_ymd).or_default();
+            bucket.skill_slice_calls += rem;
+            bucket.skill_baseline_tokens += 2_200u64.saturating_mul(rem);
+            bucket.skill_emitted_tokens += 320u64.saturating_mul(rem);
         }
     }
 
@@ -1607,8 +1799,9 @@ mod tests {
         assert_eq!(rep.metrics.skeleton_zero_repeat_hits, 1);
         assert_eq!(rep.metrics.hook_dedup_skipped_turns, 1);
         assert_eq!(rep.provider_reported_usage.planner_steps, 1);
-        assert_eq!(rep.provider_reported_usage.input_tokens, 4_200);
+        assert_eq!(rep.provider_reported_usage.input_tokens, 7_300);
         assert_eq!(rep.provider_reported_usage.cache_read_tokens, 3_100);
+        assert_eq!(rep.provider_reported_usage.uncached_input_tokens, 4_200);
         assert_eq!(rep.provider_reported_usage.output_tokens, 380);
         assert!(rep.estimated_tokens_avoided > 50_000);
 
@@ -1848,6 +2041,80 @@ mod tests {
             fmt_orch.contains("cache_hit=") && fmt_orch.contains(", model_switches=2)"),
             "Expected ', model_switches=2)' beside cache_hit in: {fmt_orch}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn antigravity_additive_tokens_skill_slice_false_positives_and_days_zero_label() {
+        let tmp = env::temp_dir().join(format!(
+            "libredb_tel_v254_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws_v254");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_slash = ws.to_string_lossy().replace('\\', "/");
+
+        let brain_dir = tmp.join("brain_v254");
+        let cid_logs = brain_dir
+            .join("cid-v254")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&cid_logs).unwrap();
+
+        let today = current_utc_date_ymd();
+        std::fs::write(
+            cid_logs.join("transcript.jsonl"),
+            format!(
+                concat!(
+                    // User pastes `=== GREP: ` and mentions `slice-skill` in USER_INPUT -> must NOT count!
+                    r#"{{"created_at":"{today}T09:00:00Z","type":"USER_INPUT","content":"Workspace: {ws}\n=== GREP: foo (1 match) ===\nCheck slice-skill and get-skill --section"}}"#, "\n",
+                    // Cold step (90000 uncached + 0 cached)
+                    r#"{{"created_at":"{today}T09:01:00Z","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":90000,"cache_read_tokens":0,"output_tokens":500,"tool_calls":[{{"name":"read_file","args":{{"Path":"telemetry.rs"}}}},{{"name":"run_command","args":{{"CommandLine":"\"libredb grep slice-skill --project .\""}}}}]}}"#, "\n",
+                    // Reading Rust source code containing `trimmed.contains("slice-skill")` and `get-skill --section` -> must NOT count!
+                    r#"{{"created_at":"{today}T09:01:05Z","type":"GENERIC","content":"1355: if (trimmed.contains(\"get-skill\") && trimmed.contains(\"--section\")) || trimmed.contains(\"slice-skill\")"}}"#, "\n",
+                    // Warm step (4000 uncached + 90000 cached = 94000 total) invoking genuine `slice-skill` + `get-skill --section`
+                    r#"{{"created_at":"{today}T09:02:00Z","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":4000,"cache_read_tokens":90000,"output_tokens":300,"tool_calls":[{{"name":"run_command","args":{{"CommandLine":"\"libredb slice-skill \\\"fluent\\\" && libredb get-skill windows-app-design --section \\\"Typography\\\"\""}}}}]}}"#, "\n",
+                    // Output of `slice-skill` (consumes 1 of the 2 pending calls with exact token counts; the 2nd flushes at EOF)
+                    r#"{{"created_at":"{today}T09:02:05Z","type":"TOOL_RESPONSE","content":"=== SKILL SECTION [1/1]: windows-app-design::Fluent (score=4.50, ~180 of 2400 tok) ===\nBody"}}"#, "\n"
+                ),
+                today = today,
+                ws = ws_slash
+            ),
+        )
+        .unwrap();
+
+        let tel_ldb = tmp.join("tel_v254.ldb");
+        let rep = build_savings_report(&SavingsQueryOptions {
+            today_only: false,
+            days: Some(0),
+            cid_filter: None,
+            project_filter: Some(&ws),
+            custom_brain_dir: Some(&brain_dir),
+            custom_telemetry_ldb: Some(&tel_ldb),
+        });
+
+        // 1. `--days 0` formats as `(today YYYY-MM-DD)`, never `(last 0 days)`
+        assert!(
+            rep.scope_label.contains("(today ") && !rep.scope_label.contains("last 0 days"),
+            "Unexpected scope_label for days=0: {}",
+            rep.scope_label
+        );
+        // 2. Additive Antigravity tokens: Step 1 = 90000+0, Step 2 = 4000+90000 -> total=184000, cache_read=90000, uncached=94000
+        assert_eq!(rep.provider_reported_usage.planner_steps, 2);
+        assert_eq!(rep.provider_reported_usage.input_tokens, 184_000);
+        assert_eq!(rep.provider_reported_usage.cache_read_tokens, 90_000);
+        assert_eq!(rep.provider_reported_usage.uncached_input_tokens, 94_000);
+        // 3. Zero false positives from USER_INPUT (`=== GREP:`), `read_file`, or `libredb grep slice-skill`!
+        assert_eq!(rep.metrics.impact_calls, 0);
+        // Exactly 2 genuine skill-slice calls (`slice-skill` @ 2400/180 + `get-skill --section` @ 2200/320)
+        assert_eq!(rep.metrics.skill_slice_calls, 2);
+        assert_eq!(rep.metrics.skill_baseline_tokens, 4_600);
+        assert_eq!(rep.metrics.skill_emitted_tokens, 500);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

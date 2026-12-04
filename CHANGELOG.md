@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.4] - 2026-12-04
+
+### Fixed
+- **Accurate additive `input_tokens` and `cache_read_tokens` accounting (`libredb savings`)**: Treats `input_tokens` paired with `cache_read_tokens` or `cache_read_input_tokens` (used by `Antigravity` and `Anthropic`) as additive uncached delta tokens (`total = input_tokens + cache_read + cache_write`) while keeping `prompt_tokens`/`promptTokenCount` with `cached_tokens`/`cachedContentTokenCount` (`OpenAI`, `xAI`, `Gemini` REST) inclusive, preventing uncached tokens on warm-cache turns from being undercounted.
+- **Eliminated false-positive `Progressive Skill Slicing` and chat-quote counts (`libredb savings`, `libredb get-skill`, `libredb slice-skill`)**: Replaced raw transcript line substring checks with structured `run_command` CLI invocation and `=== SKILL SECTION [` header matching, ignored `USER_INPUT` and `PLANNER_RESPONSE` text when scanning tool output headers, and attributed CLI `get-skill` / `slice-skill` ledger events to the active workspace when invoked inside a project.
+- **Consistent `--days 0` scope header (`libredb savings`)**: Normalized `--days 0` to `today` across both CLI and `MCP` paths so report titles format cleanly as `today (YYYY-MM-DD)` rather than `last 0 days`.
+
 ## [2.5.3] - 2026-12-04
 
 ### Added

@@ -711,10 +711,7 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 if let Ok(rec) = gdb.get_by_key(NodeKind::SkillSection, &exact_key) {
                     let body = String::from_utf8_lossy(&rec.payload);
                     let emitted_tok = ((body.len() + 3) / 4) as u64;
-                    telemetry::record_event(telemetry::TelemetryEvent::SkillSlice {
-                        baseline_tokens: full_baseline_tok.max(emitted_tok),
-                        emitted_tokens: emitted_tok,
-                    });
+                    record_skill_slice_telemetry(full_baseline_tok, emitted_tok);
                     println!("{body}");
                 } else {
                     let prefix = format!("{skill_name}::").to_ascii_lowercase();
@@ -733,10 +730,7 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         let rec = gdb.get(nid)?;
                         let body = String::from_utf8_lossy(&rec.payload);
                         let emitted_tok = ((body.len() + 3) / 4) as u64;
-                        telemetry::record_event(telemetry::TelemetryEvent::SkillSlice {
-                            baseline_tokens: full_baseline_tok.max(emitted_tok),
-                            emitted_tokens: emitted_tok,
-                        });
+                        record_skill_slice_telemetry(full_baseline_tok, emitted_tok);
                         println!("{body}");
                     } else {
                         return Err(format!("Section '{sec_title}' not found in skill '{skill_name}'").into());
@@ -4135,6 +4129,21 @@ fn resolve_default_cli_project_db(
     open_cli_ephemeral_code_db(ws_dir_opt)
 }
 
+fn record_skill_slice_telemetry(baseline_tokens: u64, emitted_tokens: u64) {
+    let ev = telemetry::TelemetryEvent::SkillSlice {
+        baseline_tokens: baseline_tokens.max(emitted_tokens),
+        emitted_tokens,
+    };
+    if let Some(ws) = env::current_dir()
+        .ok()
+        .and_then(|cwd| hooks::find_workspace_root(&cwd))
+    {
+        telemetry::record_workspace_event(&ws, ev);
+    } else {
+        telemetry::record_event(ev);
+    }
+}
+
 fn execute_skill_slice_query(
     gdb: Arc<LibreDb>,
     query: &str,
@@ -4156,10 +4165,7 @@ fn execute_skill_slice_query(
             baseline_tok = baseline_tok.saturating_add(m.full_skill_tokens as u64);
         }
     }
-    telemetry::record_event(telemetry::TelemetryEvent::SkillSlice {
-        baseline_tokens: baseline_tok.max(emitted_tok),
-        emitted_tokens: emitted_tok,
-    });
+    record_skill_slice_telemetry(baseline_tok, emitted_tok);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&matches)?);
     } else {
