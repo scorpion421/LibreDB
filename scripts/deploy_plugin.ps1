@@ -10,8 +10,8 @@ $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $VersionFile = Join-Path $ProjectRoot "VERSION"
-$LibreVersion = if (Test-Path $VersionFile) { (Get-Content -Raw $VersionFile).Trim() } else { "2.5.2" }
-if (-not $LibreVersion) { $LibreVersion = "2.5.2" }
+$LibreVersion = if (Test-Path $VersionFile) { (Get-Content -Raw $VersionFile).Trim() } else { "2.5.3" }
+if (-not $LibreVersion) { $LibreVersion = "2.5.3" }
 $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $GeminiDir = Join-Path $UserHome ".gemini"
 $LibreHome = Join-Path $GeminiDir "libredb"
@@ -482,11 +482,12 @@ All system rules, coding standards, administrative credentials, and skills live 
    - **Batching & verification**: Fix entire bug classes before rebuilding, fold verbose test/build logs via `libredb run -- <cmd>` or `libredb fold`, chain `build && test && verify`, commit memory via `libredb_memorize`, check `libredb guardrail check --path "<dir>" --staged --strict`, inspect savings/benchmarks natively via `libredb savings` and `libredb bench` (zero ad-hoc scripts), and use `WaitMsBeforeAsync=10000` without polling. Note any internal tool workarounds briefly at the end.
 
 6. **Autonomous project memory & Git/Gitea sync (pure Pull)**:
-   - Persist/recall via `libredb_memorize`, `libredb_pulse` (`query`, `cwd`, `cid`, `budget`), and `libredb get-skill <name> [--section "<Section>"]` / `libredb slice-skill "<query>"` on pure-Rust `.agents/memory.ldb`.
+   - Recall via `libredb_pulse` (`query`, `cwd`, `cid`, `budget`) and `libredb get-skill <name> [--section "<Section>"]` / `libredb slice-skill "<query>"` on pure-Rust `.agents/memory.ldb`; persist via `libredb_memorize` only after implementation and verification succeed (never speculatively during planning).
    - Use `libredb git-init`, `git-sync`, `git-release`, and `gitea-status`. Never hijack non-Gitea `origin` remotes or leak Gitea auth headers; ask before `--allow-unversioned` ("Soll ich das wirklich ohne Versionierung hochladen?") and pause on `[GITEA REPOSITORY COLLISION]`. Link URLs as `[Label](url)`.
 
-7. **Model & concurrency catalog**:
-   - `ultra` (16 reader lanes) and `pro` (8 lanes) across `Gemini 4 Argon`, `Gemini 4 Carbon`, `Gemini 3.8 Flash`, `Claude Opus 5.5`, `Claude Sonnet 5.5`, `GPT-OSS 120B`. Keep 100% of code generation on `Argon`, `Carbon`, or `Claude 5.5`; route only read-only `research` subagents to `Model="flash"`.
+7. **Model, orchestrator & concurrency catalog**:
+   - `ultra` (16 reader lanes) and `pro` (8 lanes) across `Gemini 4 Carbon`, `Gemini 4 Neon`, `Gemini 4 Hydrogen`, `Claude Opus 5.5`, `Claude Sonnet 5.5`, and `GPT-OSS 120B` (single-model or Orchestrator planner/executor split, e.g. `Carbon`/`Neon` planner with `Hydrogen`/`Neon` executor).
+   - Run `pulse`/`locate`/`impact`/`fim` upfront in planning to minimize cold KV-cache handoffs; executors may also use flat CLI one-liners (`libredb fim`, `libredb diff`, `libredb run`). Keep `TypeName="self"` coding subagents on `"inherit"` and route read-only `research` subagents to `Model="flash"`.
 
 8. **Native cross-platform app design & anti-AI-slop UI standard**:
    - Ban AI-slop aesthetics across all platforms/toolkits (`WinUI`, `WPF`, `egui`, `Tauri`, `Compose`, `SwiftUI`/`AppKit`, `GTK4`/`Libadwaita`, `Kirigami`/`Qt6`): zero neon/rainbow gradients, zero oversized pill cards (`>= 16px`) or glassmorphism blobs, zero gratuitous animations, zero bold-all-over typography, and zero hardcoded palettes overriding system Light/Dark/High-Contrast themes.
@@ -531,6 +532,7 @@ description: >-
    - Retrieves relevant rules, micro-skills, decisions, facts, tasks, snapshots, and symbols across global + workspace layers within `budget` tokens.
    - Always pass `cid` (Conversation ID) and `cwd` so RAM-first `Zero-Repeat Delta` suppresses already-delivered items (`0` disk I/O reads on Turn 2+) and automatically re-hydrates after `/compact`.
 2. **`libredb_code`** (`action`: `"index"` | `"skeleton"` | `"locate"` | `"impact"` | `"fim"` | `"grep"` | `"diff"` | `"savings"` | `"backup"` | `"restore"` | `"migrate"` | `"read"`, `target`, `destination`, `source`, `move_to`, `summary`, `instance`, `all`, `from_path`, `include_artifacts`, `query`, `show_secrets`, `files`, `symbols`, `slices`, `cwd`, `subpath`, `cid`, `force`, `symbol`, `line`, `pad`, `ignore_case`, `fixed_strings`, `word_boundary`, `context`, `max_matches`, `extensions`, `staged`, `git_ref`, `max_lines`, `format`, `days`):
+   - Quick calls: `{"action":"locate","symbols":["fn_a"]}`, `{"action":"fim","symbol":"fn_a"}`, `{"action":"diff","staged":true}` (executors with shell access can also run flat CLI one-liners `libredb fim --symbol <name>`, `libredb diff --staged`, `libredb run -- <cmd>`).
    - `"index"`: Incrementally scans non-binary source files in `target` (`< 3 ms` warm stat+hash fast path), wiring `Calls` (including Dalvik/Smali descriptors & `1..2`-char R8 methods) and `Decision -> Governs -> Symbol` synapses.
    - `"skeleton"`: Returns a `92-99%` compressed `[Lstart-Lend]` contract map of a single `target` file or multi-file batch (`files: [...]`) across 25+ languages and `< 5 us` topology-inferred extensionless files with session-aware `[Zero-Repeat Skeleton]` deduplication (`cid`).
    - `"locate"`: Returns `< 0.5 ms` 1-line `[Lstart-Lend]` symbol locations for a single `target` or batched `symbols: [...]` (`<= 64`) without full caller/callee edge traversal.
@@ -538,10 +540,10 @@ description: >-
    - `"fim"`: Returns surgical `[Lstart-Lend]` edit slices with blast-radius callers, implementors, and governing decisions attached for a file `target` (including `<path>:<line>` syntax), file-less workspace `symbol`/`symbols` lookup, or batched `slices` (`<= 32`).
    - `"grep"`: Pure-Rust `.gitignore`-aware, credential/binary-safe workspace text and pattern search annotated with enclosing `[kind name Lstart-Lend]` contracts (optional `subpath`, `ignore_case`, `fixed_strings`, `word_boundary`, `context`, `max_matches`, `extensions`).
    - `"diff"`: Symbol-annotated compact Git diff (`staged`, `git_ref`, `subpath`/`files`, `context`, `max_lines`) that redacts sensitive files and omits lockfile bodies.
-   - `"savings"`: Returns an authorized workspace 3-tier token-consumption, KV-cache hit-rate, and savings report (`days=0` for today, `days <= 3660`).
+   - `"savings"`: Returns an authorized workspace 3-tier token-consumption, KV-cache hit-rate (including orchestrator `model_switches`), and savings report (`days=0` for today, `days <= 3660`).
    - `"backup"` / `"restore"` / `"migrate"` / `"read"`: Portable unencrypted export with `sys::backup_manifest` (`destination`, `instance`, `all`), integrity-verified local re-encryption and sealing (`source`, `instance`, `all`), standalone chat or moved-folder migration (`move_to`, `summary`, `source`, `cid`, `from_path`, `include_artifacts`), and own-risk read-only inspection (`target`, `query`, `show_secrets`).
 3. **`libredb_memorize`** (`cwd`, `cid`, `facts`, `decisions`, `tasks`, `snapshot`, `learn_assoc`, `learn_reflex`, `learn_error`):
-   - Atomically commits workspace/chat facts, architectural decisions (auto-linked to symbols), tasks, milestone snapshots, language-agnostic Hebbian concept bridges, situational pitfall reflexes, or error-recovery directives.
+   - Atomically commits verified workspace/chat facts, architectural decisions (auto-linked to symbols), tasks, milestone snapshots, language-agnostic Hebbian concept bridges, situational pitfall reflexes, or error-recovery directives. Call only after implementation and verification succeed (never speculatively during planning).
 
 ## CLI commands (`libredb`)
 

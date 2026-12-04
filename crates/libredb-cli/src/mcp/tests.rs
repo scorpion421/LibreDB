@@ -2439,6 +2439,24 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
             actions.contains(&"diff"),
             "libredb_code action enum must expose 'diff': {actions:?}"
         );
+        assert!(
+            code_tool["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Quick calls:"),
+            "libredb_code description must include quick-call examples"
+        );
+        let memorize_tool = tools
+            .iter()
+            .find(|t| t["name"] == "libredb_memorize")
+            .expect("libredb_memorize must exist");
+        assert!(
+            memorize_tool["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("after verification"),
+            "libredb_memorize description must specify post-verification timing"
+        );
     }
 
     #[test]

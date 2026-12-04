@@ -392,7 +392,7 @@ pub fn handle_rpc_method(
             });
             let code_tool = json!({
                 "name": "libredb_code",
-                "description": "Code-graph navigation and DB portability: skeleton (file map; target/files), locate (symbol ranges; target/symbols), impact (callers/callees + decisions; target/symbols), fim (edit slice; target/symbol/symbols/slices), grep (symbol-annotated search), diff (symbol-annotated compact git diff), index, savings, backup (ask destination if omitted), restore, migrate, read.",
+                "description": "Code-graph navigation and DB portability. Quick calls: {\"action\":\"locate\",\"symbols\":[\"fn_a\"]}, {\"action\":\"fim\",\"symbol\":\"fn_a\"}, {\"action\":\"diff\",\"staged\":true}. Actions: skeleton (file map; target/files), locate (symbol ranges; target/symbols), impact (callers/callees + decisions; target/symbols), fim (edit slice; target/symbol/symbols/slices), grep (symbol-annotated search), diff (compact git diff), index, savings, backup (ask destination if omitted), restore, migrate, read.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -448,7 +448,7 @@ pub fn handle_rpc_method(
             });
             let memorize_tool = json!({
                 "name": "libredb_memorize",
-                "description": "Atomically persists facts, decisions (auto-linked to symbols), tasks, snapshots, Hebbian bridges, reflexes, or error fixes.",
+                "description": "Atomically persists verified facts, decisions (auto-linked to symbols), tasks, snapshots, Hebbian bridges, reflexes, or error fixes (call after verification, not speculatively in plan mode).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

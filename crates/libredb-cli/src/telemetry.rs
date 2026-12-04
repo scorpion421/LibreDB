@@ -220,6 +220,8 @@ pub struct ProviderReportedUsage {
     #[serde(default)]
     pub uncached_input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default)]
+    pub model_switches: u64,
 }
 
 impl ProviderReportedUsage {
@@ -234,6 +236,7 @@ impl ProviderReportedUsage {
             .uncached_input_tokens
             .saturating_add(rhs.uncached_input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+        self.model_switches = self.model_switches.saturating_add(rhs.model_switches);
     }
 
     pub fn cache_hit_pct(&self) -> f64 {
@@ -1065,6 +1068,23 @@ fn extract_u64_field(obj: &Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
+fn normalize_kv_cache_model_family(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut lower = trimmed.to_ascii_lowercase();
+    for suffix in ["-minimal", "-fast", "-low", "-medium", "-high", "-xhigh"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                lower.truncate(stripped.len());
+                break;
+            }
+        }
+    }
+    Some(lower)
+}
+
 fn parse_single_transcript(
     t_path: &Path,
     date_window: Option<&DateWindow>,
@@ -1082,6 +1102,7 @@ fn parse_single_transcript(
     let mut touches_proj = proj_needles.is_none();
     let mut local_by_day: BTreeMap<String, SavingsMetrics> = BTreeMap::new();
     let mut local_provider = ProviderReportedUsage::default();
+    let mut last_model_family: Option<String> = None;
     let mut matched_any_step = false;
     let mut active_hydration_tok_in_epoch: Option<(String, u64)> = None;
     let mut bytes_consumed: u64 = 0;
@@ -1132,6 +1153,23 @@ fn parse_single_transcript(
 
         let step_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         let content = val.get("content").and_then(Value::as_str).unwrap_or("");
+
+        if step_type == "PLANNER_RESPONSE" {
+            let raw_model = val
+                .get("model")
+                .or_else(|| val.get("model_name"))
+                .or_else(|| val.get("modelVersion"))
+                .or_else(|| val.get("usage").and_then(|u| u.get("model")))
+                .and_then(Value::as_str);
+            if let Some(curr_family) = raw_model.and_then(normalize_kv_cache_model_family) {
+                if let Some(prev) = &last_model_family {
+                    if prev != &curr_family && date_in_scope {
+                        local_provider.model_switches += 1;
+                    }
+                }
+                last_model_family = Some(curr_family);
+            }
+        }
 
         if date_in_scope && step_type == "PLANNER_RESPONSE" {
             let in_tok = extract_u64_field(&val, &["input_tokens", "prompt_tokens", "promptTokenCount"]);
@@ -1484,14 +1522,20 @@ pub fn format_savings_report(rep: &SavingsReport) -> String {
         } else {
             String::new()
         };
+        let switch_suffix = if p.model_switches > 0 {
+            format!(", model_switches={}", p.model_switches)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "Provider-reported usage ({} planner steps): input={} tok (cache_read={} tok, uncached={} tok{}, cache_hit={:.1}%), output={} tok\n",
+            "Provider-reported usage ({} planner steps): input={} tok (cache_read={} tok, uncached={} tok{}, cache_hit={:.1}%{}), output={} tok\n",
             p.planner_steps,
             p.input_tokens,
             p.cache_read_tokens,
             uncached,
             cache_create_suffix,
             hit_pct,
+            switch_suffix,
             p.output_tokens
         ));
     } else {
@@ -1714,6 +1758,96 @@ mod tests {
         assert!(formatted.contains("Diff & Output Folding"));
         assert!(formatted.contains("cache_hit=75.0%"));
         assert!(formatted.contains("cache_write=2000 tok"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn provider_usage_tracks_orchestrator_model_switches_ignoring_effort_tiers() {
+        let tmp = env::temp_dir().join(format!(
+            "libredb_tel_switches_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws_sw");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_slash = ws.to_string_lossy().replace('\\', "/");
+
+        // 1. Effort changes on the same base model must count 0 switches and omit `model_switches=`
+        let brain_same = tmp.join("brain_same");
+        let cid_same = brain_same
+            .join("cid-same")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&cid_same).unwrap();
+        std::fs::write(
+            cid_same.join("transcript.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"created_at":"2026-12-04T10:00:00Z","type":"USER_INPUT","content":"Workspace: {}"}}"#, "\n",
+                    r#"{{"created_at":"2026-12-04T10:01:00Z","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":5000,"cache_read_tokens":4000,"output_tokens":200}}"#, "\n",
+                    r#"{{"created_at":"2026-12-04T10:02:00Z","type":"PLANNER_RESPONSE","model":"gemini-4-neon-medium","input_tokens":5000,"cache_read_tokens":4500,"output_tokens":200}}"#, "\n"
+                ),
+                ws_slash
+            ),
+        )
+        .unwrap();
+
+        let tel_same = tmp.join("tel_same.ldb");
+        let rep_same = build_savings_report(&SavingsQueryOptions {
+            today_only: false,
+            days: None,
+            cid_filter: None,
+            project_filter: Some(&ws),
+            custom_brain_dir: Some(&brain_same),
+            custom_telemetry_ldb: Some(&tel_same),
+        });
+        assert_eq!(rep_same.provider_reported_usage.model_switches, 0);
+        let fmt_same = format_savings_report(&rep_same);
+        assert!(
+            !fmt_same.contains("model_switches="),
+            "Zero switches must omit model_switches suffix: {fmt_same}"
+        );
+
+        // 2. Orchestrator planner/executor alternation (`carbon` -> `hydrogen` -> `carbon`) = 2 switches
+        let brain_orch = tmp.join("brain_orch");
+        let cid_orch = brain_orch
+            .join("cid-orch")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&cid_orch).unwrap();
+        std::fs::write(
+            cid_orch.join("transcript.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"created_at":"2026-12-04T11:00:00Z","type":"USER_INPUT","content":"Workspace: {}"}}"#, "\n",
+                    r#"{{"created_at":"2026-12-04T11:01:00Z","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":10000,"cache_read_tokens":8000,"output_tokens":300}}"#, "\n",
+                    r#"{{"created_at":"2026-12-04T11:02:00Z","type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-high","input_tokens":10000,"cache_read_tokens":0,"output_tokens":400}}"#, "\n",
+                    r#"{{"created_at":"2026-12-04T11:03:00Z","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","input_tokens":12000,"cache_read_tokens":6000,"output_tokens":200}}"#, "\n"
+                ),
+                ws_slash
+            ),
+        )
+        .unwrap();
+
+        let tel_orch = tmp.join("tel_orch.ldb");
+        let rep_orch = build_savings_report(&SavingsQueryOptions {
+            today_only: false,
+            days: None,
+            cid_filter: None,
+            project_filter: Some(&ws),
+            custom_brain_dir: Some(&brain_orch),
+            custom_telemetry_ldb: Some(&tel_orch),
+        });
+        assert_eq!(rep_orch.provider_reported_usage.model_switches, 2);
+        let fmt_orch = format_savings_report(&rep_orch);
+        assert!(
+            fmt_orch.contains("cache_hit=") && fmt_orch.contains(", model_switches=2)"),
+            "Expected ', model_switches=2)' beside cache_hit in: {fmt_orch}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

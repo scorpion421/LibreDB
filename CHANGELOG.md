@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.3] - 2026-12-04
+
+### Added
+- **Orchestrator model-switch visibility in KV-cache telemetry (`libredb savings`)**: Tracks cross-model switches across conversation transcripts while ignoring reasoning-effort tier changes on the same base model, displaying `model_switches` directly alongside `cache_hit%` so cold-cache handoffs between planner and executor models are immediately visible.
+
+### Changed
+- **Orchestrator-aware model catalog and post-verification memory discipline (`AGENTS.md`, `SKILL.md`)**: Updated personal rules and plugin skill guides to reflect the current `Gemini 4 Carbon`, `Gemini 4 Neon`, `Gemini 4 Hydrogen`, `Claude 5.5`, and `GPT-OSS 120B` catalog with Antigravity Orchestrator planner/executor workflows, recommending upfront code-graph inspection in planning and restricting `libredb_memorize` writes to verified post-execution results.
+- **Inline quick-call examples in the `MCP` tool catalog (`libredb_code`, `libredb_memorize`)**: Added concise JSON quick-call patterns for `locate`, `fim`, and `diff` plus post-verification timing guidance directly in the `MCP` schema while keeping the `tools/list` payload compact (`<= 6,200` bytes) so faster executor models invoke `LibreDB` accurately on the first try.
+
+### Fixed
+- **Retired unprefixed legacy model-routing rule during global modernization (`libredb modernize-global`)**: Deprecates both prefixed and unprefixed legacy v1 model-routing rule entries in `~/.gemini/libredb/customizations.ldb` while preserving all custom organization and user rules.
+
 ## [2.5.2] - 2026-12-03
 
 ### Fixed

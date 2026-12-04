@@ -3372,11 +3372,13 @@ pub(crate) fn modernize_global_db_with_options(
     if gdb.deprecate_key(NodeKind::Generic, "sqlite_mirror::central")? {
         deprecated_legacy += 1;
     }
-    if gdb.deprecate_key(
-        NodeKind::Rule,
+    for legacy_model_rule in [
         "rule:global::adaptive-model-concurrency-quota-routing",
-    )? {
-        deprecated_legacy += 1;
+        "adaptive-model-concurrency-quota-routing",
+    ] {
+        if gdb.deprecate_key(NodeKind::Rule, legacy_model_rule)? {
+            deprecated_legacy += 1;
+        }
     }
     if gdb
         .get_by_key(NodeKind::Rule, "rule:stack:flutter::flutter-hot_reload")
@@ -4921,6 +4923,58 @@ mod tests {
         ])
         .is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modernize_global_deprecates_unprefixed_adaptive_model_concurrency_rule() {
+        let dir = std::env::temp_dir().join(format!(
+            "libredb_modernize_legacy_model_rule_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gdb_path = dir.join("customizations.ldb");
+        let dummy_skill = dir.join("SKILL.md");
+        std::fs::write(&dummy_skill, "# Dummy\n").unwrap();
+        let test_skills_dir = dir.join("skills");
+        std::fs::create_dir_all(&test_skills_dir).unwrap();
+
+        let gdb = Arc::new(LibreDb::open(&gdb_path).unwrap());
+        gdb.put(
+            WriteRequest::new(
+                NodeKind::Rule,
+                b"Legacy v1 Argon / gemini-digest / ast-map rule".to_vec(),
+            )
+            .with_key("adaptive-model-concurrency-quota-routing")
+            .with_importance(200),
+        )
+        .unwrap();
+        gdb.put(
+            WriteRequest::new(
+                NodeKind::Rule,
+                b"Custom organization rule must survive modernization".to_vec(),
+            )
+            .with_key("custom-org-policy")
+            .with_importance(200),
+        )
+        .unwrap();
+
+        modernize_global_db(&gdb, Some(&dummy_skill), Some(&test_skills_dir), true).unwrap();
+        assert!(
+            gdb.get_by_key(NodeKind::Rule, "adaptive-model-concurrency-quota-routing")
+                .is_err(),
+            "Unprefixed legacy adaptive-model-concurrency-quota-routing rule must be deprecated"
+        );
+        assert!(
+            gdb.get_by_key(NodeKind::Rule, "custom-org-policy").is_ok(),
+            "Custom user rules must remain active"
+        );
+
+        drop(gdb);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
