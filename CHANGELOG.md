@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.5] - 2026-12-07
+
+### Added
+- **Node-ID deprecation with automatic seal preservation (`libredb deprecate <db.ldb> --id <node_id>`)**: Allows deprecating unkeyed cognitive entries (such as milestone snapshots) directly by node ID while updating the workspace `HMAC-SHA256` trust seal and blocking `Config` node mutations.
+
+### Changed
+- **Zero-touch automatic workspace authorization on personal installations (`--profile personal`, `MCP` authorization)**: Enables `mcp:allow_untrusted_workspaces = true` by default on personal single-user installations (`libredb install --profile personal`, `deploy_plugin.ps1 -Profile Personal`, `deploy_plugin.sh --profile personal`), allowing newly created or freshly cloned repositories (including nested clones and repositories carrying upstream `.agents/` rule or skill folders) to index and auto-seal their own `.agents/memory.ldb` on first `libredb_memorize` with zero manual `libredb trust` ceremony, while still quarantining any folder carrying a pre-existing foreign, unsealed, or tampered `.agents/memory.ldb`. Enterprise `--profile neutral` installations remain strict allowlist-only by default.
+
 ## [2.5.4] - 2026-12-04
 
 ### Fixed

@@ -237,7 +237,7 @@ Core Storage & Graph Commands:
   libredb get <db.ldb> <node_id>
   libredb get-key <db.ldb> <kind> <key>
   libredb link <db.ldb> <src_id> <edge_kind> <dst_id> [--weight <0..255>]
-  libredb deprecate <db.ldb> <kind> <key>
+  libredb deprecate <db.ldb> (<kind> <key> | --id <node_id>)
   libredb trace <db.ldb> <node_id> [--depth <n>]
   libredb recall <db.ldb> <seed_id> [--hops <n>] [--budget <tokens>]
   libredb compact <db.ldb> [--prune]
@@ -2530,43 +2530,89 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "deprecate" => {
             let cli = CliSpec::new(
                 "deprecate",
-                "libredb deprecate <db.ldb> <kind> <key> [--global <customizations.ldb>]",
+                "libredb deprecate <db.ldb> (<kind> <key> | --id <node_id>) [--global <customizations.ldb>]",
             )
-            .positionals(3, Some(3))
+            .positionals(1, Some(3))
             .raw_value_slots(&[2])
             .allow_global()
+            .values(&["--id"])
             .parse(sub_args)?;
-            let kind = NodeKind::parse(&cli.positionals[1])
-                .ok_or_else(|| format!("Unknown node kind '{}'", cli.positionals[1]))?;
-            if kind == NodeKind::Config
-                && security::is_admin_only_security_config_key(&cli.positionals[2])
-            {
-                return Err(format!(
-                    "Refusing to deprecate reserved cryptographic/policy Config key '{}' via 'libredb deprecate'; use 'libredb trust --revoke' or 'libredb config unset' instead.",
-                    cli.positionals[2]
-                )
-                .into());
-            }
+            let id_opt = cli.parse_value::<u64>("--id")?;
             let db_path = Path::new(&cli.positionals[0]);
-            ensure_valid_cli_db_path(db_path)?;
-            let gdb_opt = hooks::open_global_ldb_checked(cli.global_deref())?;
-            let seal_guard =
-                security::PreMutationSealGuard::verify_before_write(gdb_opt.as_deref(), db_path)?;
-            let db = LibreDb::open(db_path)?;
-            let removed = db.deprecate_key(kind, &cli.positionals[2])?;
-            if removed {
-                seal_guard.reseal_after_write(gdb_opt.as_deref(), &db)?;
-                println!(
-                    "Deprecated active key '{}' ({})",
-                    cli.positionals[2],
-                    kind.as_str()
-                );
+            if let Some(node_id) = id_opt {
+                if cli.positionals.len() != 1 {
+                    return Err(
+                        "Usage: libredb deprecate <db.ldb> --id <node_id> [--global <customizations.ldb>]"
+                            .into(),
+                    );
+                }
+                ensure_valid_cli_db_path(db_path)?;
+                let gdb_opt = hooks::open_global_ldb_checked(cli.global_deref())?;
+                let seal_guard = security::PreMutationSealGuard::verify_before_write(
+                    gdb_opt.as_deref(),
+                    db_path,
+                )?;
+                let db = LibreDb::open(db_path)?;
+                match db.get(node_id) {
+                    Ok(rec) => {
+                        if rec.kind == NodeKind::Config {
+                            return Err(
+                                "Refusing to deprecate Config node via '--id'; use 'libredb trust --revoke' or 'libredb config unset' instead."
+                                    .into(),
+                            );
+                        }
+                        let removed = db.deprecate_nodes(&[node_id])? > 0;
+                        if removed {
+                            seal_guard.reseal_after_write(gdb_opt.as_deref(), &db)?;
+                            println!("Deprecated active node #{node_id} ({})", rec.kind.as_str());
+                        } else {
+                            println!("Node #{node_id} was already inactive");
+                        }
+                    }
+                    Err(_) => {
+                        println!("Node #{node_id} not found");
+                    }
+                }
             } else {
-                println!(
-                    "Key '{}' ({}) not found",
-                    cli.positionals[2],
-                    kind.as_str()
-                );
+                if cli.positionals.len() != 3 {
+                    return Err(
+                        "Usage: libredb deprecate <db.ldb> (<kind> <key> | --id <node_id>) [--global <customizations.ldb>]"
+                            .into(),
+                    );
+                }
+                let kind = NodeKind::parse(&cli.positionals[1])
+                    .ok_or_else(|| format!("Unknown node kind '{}'", cli.positionals[1]))?;
+                if kind == NodeKind::Config
+                    && security::is_admin_only_security_config_key(&cli.positionals[2])
+                {
+                    return Err(format!(
+                        "Refusing to deprecate reserved cryptographic/policy Config key '{}' via 'libredb deprecate'; use 'libredb trust --revoke' or 'libredb config unset' instead.",
+                        cli.positionals[2]
+                    )
+                    .into());
+                }
+                ensure_valid_cli_db_path(db_path)?;
+                let gdb_opt = hooks::open_global_ldb_checked(cli.global_deref())?;
+                let seal_guard = security::PreMutationSealGuard::verify_before_write(
+                    gdb_opt.as_deref(),
+                    db_path,
+                )?;
+                let db = LibreDb::open(db_path)?;
+                let removed = db.deprecate_key(kind, &cli.positionals[2])?;
+                if removed {
+                    seal_guard.reseal_after_write(gdb_opt.as_deref(), &db)?;
+                    println!(
+                        "Deprecated active key '{}' ({})",
+                        cli.positionals[2],
+                        kind.as_str()
+                    );
+                } else {
+                    println!(
+                        "Key '{}' ({}) not found",
+                        cli.positionals[2],
+                        kind.as_str()
+                    );
+                }
             }
         }
         "trace" => {
@@ -4980,6 +5026,78 @@ mod tests {
             "Custom user rules must remain active"
         );
 
+        drop(gdb);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_deprecate_by_id_reseals_workspace_and_blocks_config_nodes() {
+        let dir = std::env::temp_dir().join(format!(
+            "libredb_deprecate_by_id_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".agents")).unwrap();
+        let gdb_path = dir.join("customizations.ldb");
+        let pdb_path = ws.join(".agents").join("memory.ldb");
+
+        let (snap_id, cfg_id) = {
+            let gdb = LibreDb::open(&gdb_path).unwrap();
+            let pdb = LibreDb::open(&pdb_path).unwrap();
+            let sid = pdb
+                .put(WriteRequest::new(
+                    NodeKind::Snapshot,
+                    b"Unkeyed snapshot to clean up".to_vec(),
+                ))
+                .unwrap();
+            let cid = pdb
+                .put(
+                    WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                        .with_key("custom_toggle"),
+                )
+                .unwrap();
+            security::seal_workspace_memory(&gdb, &pdb, &ws).unwrap();
+            (sid, cid)
+        };
+
+        let pdb_s = pdb_path.to_string_lossy().into_owned();
+        let gdb_s = gdb_path.to_string_lossy().into_owned();
+
+        // Config nodes must be blocked on `--id`
+        assert!(run_with_args(&[
+            "deprecate".to_owned(),
+            pdb_s.clone(),
+            "--id".to_owned(),
+            cfg_id.to_string(),
+            "--global".to_owned(),
+            gdb_s.clone(),
+        ])
+        .is_err());
+
+        // Unkeyed Snapshot node deprecates cleanly and preserves workspace v4 seal
+        run_with_args(&[
+            "deprecate".to_owned(),
+            pdb_s,
+            "--id".to_owned(),
+            snap_id.to_string(),
+            "--global".to_owned(),
+            gdb_s,
+        ])
+        .unwrap();
+
+        let gdb = LibreDb::open(&gdb_path).unwrap();
+        assert!(
+            security::is_workspace_memory_trusted(Some(&gdb), &ws),
+            "Workspace v4 seal must remain valid after deprecate --id"
+        );
+        let pdb = LibreDb::open(&pdb_path).unwrap();
+        assert_eq!(pdb.list_inodes(Some(NodeKind::Snapshot), false).len(), 0);
+
+        drop(pdb);
         drop(gdb);
         let _ = std::fs::remove_dir_all(&dir);
     }

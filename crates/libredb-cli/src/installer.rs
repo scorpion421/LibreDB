@@ -841,7 +841,7 @@ description: >-
    - `"savings"`: Returns an authorized workspace 3-tier token-consumption, KV-cache hit-rate (including orchestrator `model_switches`), and savings report (`days=0` for today, `days <= 3660`).
    - `"backup"` / `"restore"` / `"migrate"` / `"read"`: Portable unencrypted export with `sys::backup_manifest` (`destination`, `instance`, `all`), integrity-verified local re-encryption and sealing (`source`, `instance`, `all`), standalone chat or moved-folder migration (`move_to`, `summary`, `source`, `cid`, `from_path`, `include_artifacts`), and own-risk read-only inspection (`target`, `query`, `show_secrets`).
 3. **`libredb_memorize`** (`cwd`, `cid`, `facts`, `decisions`, `tasks`, `snapshot`, `learn_assoc`, `learn_reflex`, `learn_error`):
-   - Atomically commits verified workspace/chat facts, architectural decisions (auto-linked to symbols), tasks, milestone snapshots, language-agnostic Hebbian concept bridges, situational pitfall reflexes, or error-recovery directives. Call only after implementation and verification succeed (never speculatively during planning).
+   - Atomically commits verified workspace/chat facts, architectural decisions (auto-linked to symbols), tasks, milestone snapshots, language-agnostic Hebbian concept bridges, situational pitfall reflexes, or error-recovery directives. Call only after implementation and verification succeed (never speculatively during planning). On `--profile personal`, clean new project folders (without a foreign unsealed `.agents/memory.ldb`) work automatically without running `libredb trust` and auto-seal on first `libredb_memorize`; never store a new project's capsules inside an unrelated neighbor workspace's `.ldb`.
 
 ## CLI commands (`libredb`)
 
@@ -919,7 +919,7 @@ fn personal_agents_md_text() -> String {
         "   - **Subagent firewall**: Run 1-3 file edits and WMI/CIM commands in main context; delegate `>= 4` searches or `> 5` files to `research` (`Model=\"flash\"`).\n",
         "   - **Batching & verification**: Fix entire bug classes before rebuilding, fold verbose test/build logs via `libredb run -- <cmd>` or `libredb fold`, chain `build && test && verify`, commit memory via `libredb_memorize`, check `libredb guardrail check --path \"<dir>\" --staged --strict`, inspect savings/benchmarks natively via `libredb savings` and `libredb bench` (zero ad-hoc scripts), and use `WaitMsBeforeAsync=10000` without polling. Note any internal tool workarounds briefly at the end.\n\n",
         "6. **Autonomous project memory & Git/Gitea sync (pure Pull)**:\n",
-        "   - Recall via `libredb_pulse` (`query`, `cwd`, `cid`, `budget`) and `libredb get-skill <name> [--section \"<Section>\"]` / `libredb slice-skill \"<query>\"` on pure-Rust `.agents/memory.ldb`; persist via `libredb_memorize` only after implementation and verification succeed (never speculatively during planning).\n",
+        "   - Recall via `libredb_pulse` (`query`, `cwd`, `cid`, `budget`) and `libredb get-skill <name> [--section \"<Section>\"]` / `libredb slice-skill \"<query>\"` on pure-Rust `.agents/memory.ldb`; persist via `libredb_memorize` only after implementation and verification succeed (never speculatively during planning). Clean new folders (without a foreign `.agents/memory.ldb`) work automatically with zero `libredb trust` needed; never write a new project's memory into another workspace's `.ldb`.\n",
         "   - Use `libredb git-init`, `git-sync`, `git-release`, and `gitea-status`. Never hijack non-Gitea `origin` remotes or leak Gitea auth headers; ask before `--allow-unversioned` (\"Soll ich das wirklich ohne Versionierung hochladen?\") and pause on `[GITEA REPOSITORY COLLISION]`. Link URLs as `[Label](url)`.\n\n",
         "7. **Model, orchestrator & concurrency catalog**:\n",
         "   - `ultra` (16 reader lanes) and `pro` (8 lanes) across `Gemini 4 Carbon`, `Gemini 4 Neon`, `Gemini 4 Hydrogen`, `Claude Opus 5.5`, `Claude Sonnet 5.5`, and `GPT-OSS 120B` (single-model or Orchestrator planner/executor split, e.g. `Carbon`/`Neon` planner with `Hydrogen`/`Neon` executor).\n",
@@ -1310,6 +1310,10 @@ pub fn execute_install_command(opts: &InstallOptions) -> Result<InstallReport, S
     let _ = gdb.deprecate_key(NodeKind::Config, "hook:exploratory_firewall");
     if profile == InstallProfile::Personal {
         let _ = gdb.put(
+            WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                .with_key("mcp:allow_untrusted_workspaces"),
+        );
+        let _ = gdb.put(
             WriteRequest::new(NodeKind::Config, b"true".to_vec()).with_key("guardrail:style_rules"),
         );
         let _ = gdb.put(
@@ -1321,6 +1325,7 @@ pub fn execute_install_command(opts: &InstallOptions) -> Result<InstallReport, S
                 .with_key("git:author_email"),
         );
     } else {
+        let _ = gdb.deprecate_key(NodeKind::Config, "mcp:allow_untrusted_workspaces");
         let _ = gdb.deprecate_key(NodeKind::Config, "guardrail:style_rules");
         let _ = gdb.deprecate_key(NodeKind::Config, "git:author_name");
         let _ = gdb.deprecate_key(NodeKind::Config, "git:author_email");
@@ -2162,6 +2167,14 @@ mod tests {
         assert!(gdb
             .get_by_key(NodeKind::Rule, "reflex::libredb-self-update-no-edit-guard")
             .is_ok());
+        assert_eq!(
+            String::from_utf8_lossy(
+                &gdb.get_by_key(NodeKind::Config, "mcp:allow_untrusted_workspaces")
+                    .expect("Personal profile must enable zero-touch clean workspaces")
+                    .payload
+            ),
+            "true"
+        );
         drop(gdb);
 
         // 2. Subsequent install with profile=None must auto-preserve Personal profile cleanly!

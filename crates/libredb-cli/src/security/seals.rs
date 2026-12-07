@@ -747,8 +747,9 @@ pub fn is_workspace_memory_trusted(global_db: Option<&LibreDb>, ws_root: &Path) 
         return !has_prior_seal && global_rev == 0;
     }
 
-    let path_authorized =
-        explicitly_allowed || is_workspace_path_authorized_synced(gdb, ws_root);
+    let path_authorized = explicitly_allowed
+        || is_workspace_path_authorized_synced(gdb, ws_root)
+        || is_mcp_untrusted_workspaces_allowed(gdb);
     if !ldb_path.is_file() {
         return false;
     }

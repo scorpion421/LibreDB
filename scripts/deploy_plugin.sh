@@ -37,9 +37,9 @@ done
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-LIBRE_VERSION=$(tr -d ' \t\r\n' < "$PROJECT_ROOT/VERSION" 2>/dev/null || echo "2.5.4")
+LIBRE_VERSION=$(tr -d ' \t\r\n' < "$PROJECT_ROOT/VERSION" 2>/dev/null || echo "2.5.5")
 case "$LIBRE_VERSION" in
-    ""|*[!0-9A-Za-z._+-]*) LIBRE_VERSION="2.5.4" ;;
+    ""|*[!0-9A-Za-z._+-]*) LIBRE_VERSION="2.5.5" ;;
 esac
 USER_HOME="${HOME:-$(pwd)}"
 GEMINI_DIR="$USER_HOME/.gemini"
@@ -321,7 +321,7 @@ All system rules, coding standards, administrative credentials, and skills live 
    - **Batching & verification**: Fix entire bug classes before rebuilding, fold verbose test/build logs via `libredb run -- <cmd>` or `libredb fold`, chain `build && test && verify`, commit memory via `libredb_memorize`, check `libredb guardrail check --path "<dir>" --staged --strict`, inspect savings/benchmarks natively via `libredb savings` and `libredb bench` (zero ad-hoc scripts), and use `WaitMsBeforeAsync=10000` without polling. Note any internal tool workarounds briefly at the end.
 
 6. **Autonomous project memory & Git/Gitea sync (pure Pull)**:
-   - Recall via `libredb_pulse` (`query`, `cwd`, `cid`, `budget`) and `libredb get-skill <name> [--section "<Section>"]` / `libredb slice-skill "<query>"` on pure-Rust `.agents/memory.ldb`; persist via `libredb_memorize` only after implementation and verification succeed (never speculatively during planning).
+   - Recall via `libredb_pulse` (`query`, `cwd`, `cid`, `budget`) and `libredb get-skill <name> [--section "<Section>"]` / `libredb slice-skill "<query>"` on pure-Rust `.agents/memory.ldb`; persist via `libredb_memorize` only after implementation and verification succeed (never speculatively during planning). Clean new folders (without a foreign `.agents/memory.ldb`) work automatically with zero `libredb trust` needed; never write a new project's memory into another workspace's `.ldb`.
    - Use `libredb git-init`, `git-sync`, `git-release`, and `gitea-status`. Never hijack non-Gitea `origin` remotes or leak Gitea auth headers; ask before `--allow-unversioned` ("Soll ich das wirklich ohne Versionierung hochladen?") and pause on `[GITEA REPOSITORY COLLISION]`. Link URLs as `[Label](url)`.
 
 7. **Model, orchestrator & concurrency catalog**:
@@ -381,7 +381,7 @@ description: >-
    - `"savings"`: Returns an authorized workspace 3-tier token-consumption, KV-cache hit-rate (including orchestrator `model_switches`), and savings report (`days=0` for today, `days <= 3660`).
    - `"backup"` / `"restore"` / `"migrate"` / `"read"`: Portable unencrypted export with `sys::backup_manifest` (`destination`, `instance`, `all`), integrity-verified local re-encryption and sealing (`source`, `instance`, `all`), standalone chat or moved-folder migration (`move_to`, `summary`, `source`, `cid`, `from_path`, `include_artifacts`), and own-risk read-only inspection (`target`, `query`, `show_secrets`).
 3. **`libredb_memorize`** (`cwd`, `cid`, `facts`, `decisions`, `tasks`, `snapshot`, `learn_assoc`, `learn_reflex`, `learn_error`):
-   - Atomically commits verified workspace/chat facts, architectural decisions (auto-linked to symbols), tasks, milestone snapshots, language-agnostic Hebbian concept bridges, situational pitfall reflexes, or error-recovery directives. Call only after implementation and verification succeed (never speculatively during planning).
+   - Atomically commits verified workspace/chat facts, architectural decisions (auto-linked to symbols), tasks, milestone snapshots, language-agnostic Hebbian concept bridges, situational pitfall reflexes, or error-recovery directives. Call only after implementation and verification succeed (never speculatively during planning). On `--profile personal`, clean new project folders (without a foreign unsealed `.agents/memory.ldb`) work automatically without running `libredb trust` and auto-seal on first `libredb_memorize`; never store a new project's capsules inside an unrelated neighbor workspace's `.ldb`.
 
 ## CLI commands (`libredb`)
 
@@ -441,12 +441,14 @@ EOF
 if [ "$PROFILE" = "personal" ]; then
     "$TARGET_EXE" config unset "hook:subagent_flash_routing" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "hook:exploratory_firewall" --global "$GLOBAL_LDB" >/dev/null
+    "$TARGET_EXE" config set "mcp:allow_untrusted_workspaces" "true" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config set "guardrail:style_rules" "true" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config set "git:author_name" "Antigravity" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config set "git:author_email" "antigravity@local.dev" --global "$GLOBAL_LDB" >/dev/null
 else
     "$TARGET_EXE" config unset "hook:subagent_flash_routing" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "hook:exploratory_firewall" --global "$GLOBAL_LDB" >/dev/null
+    "$TARGET_EXE" config unset "mcp:allow_untrusted_workspaces" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "guardrail:style_rules" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "git:author_name" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "git:author_email" --global "$GLOBAL_LDB" >/dev/null

@@ -249,15 +249,40 @@ impl McpServerState {
             .into_iter()
             .max_by_key(|p| crate::security::normalize_workspace_key(p).len())
         {
-            // Reject unapproved nested `.agents` boundaries strictly below `selected_root`:
-            // if `selected_root < d <= canon` contains its own `.agents` directory, `d` was NOT
-            // authorized as a nested workspace (otherwise `max_by_key` would have selected `d`),
-            // so `canon` must NOT silently fall back into `selected_root`'s cognitive brain!
+            // Reject unapproved nested `.agents` boundaries strictly below `selected_root` in strict
+            // mode, or promote clean nested repositories/workspaces (`d` carrying `.agents` or `.git`)
+            // to their own isolated cognitive root when unpinned `mcp:allow_untrusted_workspaces` is active:
+            let allow_clean_untrusted = self.pinned_workspace_root.is_none()
+                && self
+                    .global_db
+                    .as_deref()
+                    .is_some_and(crate::security::is_mcp_untrusted_workspaces_allowed);
             let selected_norm = crate::security::normalize_workspace_key(&selected_root);
             let mut probe_anc = Some(canon.as_path());
             while let Some(d) = probe_anc {
                 if crate::security::normalize_workspace_key(d) == selected_norm {
                     break;
+                }
+                if allow_clean_untrusted && (d.join(".agents").is_dir() || d.join(".git").exists()) {
+                    if crate::security::is_forbidden_mcp_workspace_root(d) {
+                        return Err(format!(
+                            "LibreDB MCP access denied: '{}' is a forbidden workspace root",
+                            d.display()
+                        ));
+                    }
+                    if require_trusted_memory
+                        && !crate::security::is_workspace_memory_trusted(
+                            self.global_db.as_deref(),
+                            d,
+                        )
+                    {
+                        let diag = crate::security::diagnose_untrusted_workspace_db(
+                            self.global_db.as_deref(),
+                            d,
+                        );
+                        return Err(format!("LibreDB MCP access denied: {diag}"));
+                    }
+                    return Ok(d.to_path_buf());
                 }
                 if d.join(".agents").is_dir() {
                     let clean_d = crate::security::strip_verbatim_prefix(d);

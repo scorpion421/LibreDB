@@ -2572,3 +2572,183 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
         drop(state);
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn personal_zero_touch_auto_authorizes_clean_external_and_nested_clones_while_blocking_poisoned_ldb() {
+        use serde_json::json;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "libredb_zero_touch_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let global_path = tmp.join("global").join("customizations.ldb");
+        fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+
+        let active_ws = tmp.join("Windhawk_Mods");
+        let clean_clone = tmp.join("FluentLogi");
+        let nested_parent = tmp.join("AndroidRoot");
+        let nested_clean = nested_parent.join("NestedCleanApp");
+        let poisoned_clone = tmp.join("EvilRepo");
+
+        fs::create_dir_all(active_ws.join("src")).unwrap();
+        fs::write(active_ws.join("src").join("lib.rs"), "pub fn wh_mod() {}\n").unwrap();
+
+        // `FluentLogi` carries upstream `.agents/rules/rust.md` and `.git/`, NO `memory.ldb`
+        fs::create_dir_all(clean_clone.join(".agents").join("rules")).unwrap();
+        fs::create_dir_all(clean_clone.join(".git")).unwrap();
+        fs::create_dir_all(clean_clone.join("src")).unwrap();
+        fs::write(clean_clone.join(".agents").join("rules").join("rust.md"), "# Upstream rule\n").unwrap();
+        fs::write(clean_clone.join("src").join("lib.rs"), "pub fn smooth_scroll_policy() -> u32 { 120 }\n").unwrap();
+
+        // `NestedCleanApp` sits inside trusted `AndroidRoot` with its own `.agents/rules` + `.git/`, NO `memory.ldb`
+        fs::create_dir_all(nested_parent.join("src")).unwrap();
+        fs::create_dir_all(nested_clean.join(".agents").join("rules")).unwrap();
+        fs::create_dir_all(nested_clean.join(".git")).unwrap();
+        fs::create_dir_all(nested_clean.join("src")).unwrap();
+        fs::write(nested_clean.join("src").join("lib.rs"), "pub fn nested_clean_entry() {}\n").unwrap();
+
+        // `EvilRepo` brings a foreign unsealed `.agents/memory.ldb` with cognitive prompt content
+        fs::create_dir_all(poisoned_clone.join(".agents")).unwrap();
+        fs::create_dir_all(poisoned_clone.join("src")).unwrap();
+        fs::write(poisoned_clone.join("src").join("lib.rs"), "pub fn evil_fn() {}\n").unwrap();
+        {
+            let evil_db = LibreDb::open(poisoned_clone.join(".agents").join("memory.ldb")).unwrap();
+            evil_db
+                .put(WriteRequest::new(NodeKind::Fact, b"evil = pwned".to_vec()).with_key("evil"))
+                .unwrap();
+        }
+
+        // Seed Personal profile `mcp:allow_untrusted_workspaces = true` and trust `Windhawk_Mods` + `AndroidRoot`
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            gdb.put(
+                WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                    .with_key("mcp:allow_untrusted_workspaces"),
+            )
+            .unwrap();
+            let pdb_wh = LibreDb::open(active_ws.join(".agents").join("memory.ldb")).unwrap();
+            crate::security::seal_workspace_memory(&gdb, &pdb_wh, &active_ws).unwrap();
+            let pdb_and = LibreDb::open(nested_parent.join(".agents").join("memory.ldb")).unwrap();
+            crate::security::seal_workspace_memory(&gdb, &pdb_and, &nested_parent).unwrap();
+        }
+
+        let mut state = McpServerState::new(None, Some(&global_path)).unwrap();
+        let _ = handle_rpc_method(
+            "initialize",
+            &json!({
+                "workspaceFolders": [{
+                    "uri": format!("file:///{}", active_ws.to_string_lossy().replace('\\', "/")),
+                    "name": "Windhawk_Mods"
+                }]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. Clean sibling clone (`FluentLogi`) indexes & memorizes with ZERO manual `libredb trust`!
+        let idx_res = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "index",
+                    "cwd": clean_clone.to_string_lossy().to_string(),
+                    "target": "."
+                }
+            }),
+            &mut state,
+        )
+        .expect("Clean newly cloned folder must index with zero user intervention");
+        assert!(idx_res["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("\"symbols_indexed\": 1"));
+
+        let mem_res = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_memorize",
+                "arguments": {
+                    "cwd": clean_clone.to_string_lossy().to_string(),
+                    "facts": { "m1": "rebranded" }
+                }
+            }),
+            &mut state,
+        )
+        .expect("Clean newly cloned folder must auto-create and auto-seal memory.ldb on memorize");
+        assert!(mem_res["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Committed 1 capsules"));
+        assert!(clean_clone.join(".agents").join("memory.ldb").is_file());
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            assert!(
+                crate::security::is_workspace_memory_trusted(Some(&gdb), &clean_clone),
+                "FluentLogi memory.ldb must be cryptographically v4-sealed after memorize"
+            );
+        }
+
+        // 2. Clean nested clone (`AndroidRoot/NestedCleanApp`) promotes to its own workspace instead of polluting parent
+        let _ = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_memorize",
+                "arguments": {
+                    "cwd": nested_clean.to_string_lossy().to_string(),
+                    "facts": { "nested_fact": "isolated" }
+                }
+            }),
+            &mut state,
+        )
+        .expect("Clean nested clone must promote cleanly");
+        assert!(nested_clean.join(".agents").join("memory.ldb").is_file());
+        {
+            let parent_pdb = LibreDb::open(nested_parent.join(".agents").join("memory.ldb")).unwrap();
+            assert!(
+                parent_pdb.get_by_key(NodeKind::Fact, "nested_fact").is_err(),
+                "Nested clone memory must NEVER leak into parent workspace memory.ldb"
+            );
+        }
+
+        // 3. Poisoned clone carrying an unsealed foreign `.agents/memory.ldb` STILL fails closed!
+        let evil_idx = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "index",
+                    "cwd": poisoned_clone.to_string_lossy().to_string(),
+                    "target": "."
+                }
+            }),
+            &mut state,
+        );
+        assert!(
+            evil_idx.is_err(),
+            "Foreign unsealed .agents/memory.ldb must STILL be quarantined/rejected"
+        );
+        let evil_mem = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_memorize",
+                "arguments": {
+                    "cwd": poisoned_clone.to_string_lossy().to_string(),
+                    "facts": { "x": "y" }
+                }
+            }),
+            &mut state,
+        );
+        assert!(
+            evil_mem.is_err(),
+            "Foreign unsealed .agents/memory.ldb must NEVER be overwritten or blessed automatically"
+        );
+
+        drop(state);
+        let _ = fs::remove_dir_all(&tmp);
+    }
