@@ -883,6 +883,47 @@ pub fn cmd_gitea_release(
                 cfg.url
             );
         }
+        // Deterministic post-release memory synchronization (zero LLM tokens): if this workspace
+        // already has a trusted `.agents/memory.ldb`, keep `active_version`, `latest_release_tag`,
+        // and `latest_release_commit` automatically up to date under `PreMutationSealGuard`.
+        if let Some(latest_tag) = synced.last() {
+            let mem_ldb = clean_root.join(".agents").join("memory.ldb");
+            if mem_ldb.is_file()
+                && crate::security::is_workspace_memory_trusted(Some(&ldb), &clean_root)
+            {
+                let head_short = Command::new("git")
+                    .args(["rev-parse", "--short", "HEAD"])
+                    .current_dir(&clean_root)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if let Ok(seal_guard) =
+                    crate::security::PreMutationSealGuard::verify_before_write(
+                        Some(&ldb),
+                        &mem_ldb,
+                    )
+                {
+                    if let Ok(pdb) = libredb_core::LibreDb::open(&mem_ldb) {
+                        let clean_ver = latest_tag
+                            .trim()
+                            .trim_start_matches(['v', 'V'])
+                            .to_owned();
+                        let mut spec = libredb_cognitive::AtomicBatchSpec::default();
+                        spec.facts.push(("active_version".to_owned(), clean_ver));
+                        spec.facts
+                            .push(("latest_release_tag".to_owned(), latest_tag.clone()));
+                        if let Some(sha) = head_short {
+                            spec.facts.push(("latest_release_commit".to_owned(), sha));
+                        }
+                        if libredb_cognitive::execute_atomic_batch(&pdb, &spec).is_ok() {
+                            let _ = seal_guard.reseal_after_write(Some(&ldb), &pdb);
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

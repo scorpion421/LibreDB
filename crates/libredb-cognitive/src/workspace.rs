@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 /// Internal non-sealed cache key storing `(len, mtime_ns, content_hash)` per workspace file
 /// plus governance fingerprint for `< 2 ms` `racy-git`-safe incremental skip.
 pub const WORKSPACE_GRAPH_STATE_KEY: &str = "sys::workspace_graph_state";
+/// Tiny 1-byte marker written by single-file hook edits so they invalidate the fast-path without
+/// re-serializing the full `WorkspaceGraphState` blob on every edit.
+pub const WORKSPACE_GRAPH_DIRTY_KEY: &str = "sys::workspace_graph_dirty";
 /// Ephemeral `WorkingSet` key prefix staging `PreToolUse` edits until disk bytes match `expected_post_hash`.
 pub const TENTATIVE_EDIT_PREFIX: &str = "tentative_edit::";
 pub use crate::learning::{
@@ -198,6 +201,16 @@ pub struct FimSliceBundle {
 
 impl FimSliceBundle {
     pub fn format_compact(&self) -> String {
+        let mut seen_decisions = HashSet::new();
+        let mut seen_pitfalls = HashSet::new();
+        self.format_compact_dedup(&mut seen_decisions, &mut seen_pitfalls)
+    }
+
+    pub(crate) fn format_compact_dedup(
+        &self,
+        seen_decisions: &mut HashSet<String>,
+        seen_pitfalls: &mut HashSet<String>,
+    ) -> String {
         let sym_lbl = self.target_symbol.as_deref().unwrap_or("<line-window>");
         let mut out = format!(
             "=== FIM SLICE: {} :: {} [L{}-L{} of L{}] ===\n",
@@ -207,17 +220,29 @@ impl FimSliceBundle {
             self.window_end_line,
             self.total_file_lines
         );
-        if !self.governing_decisions.is_empty() {
+        let fresh_decisions: Vec<&String> = self
+            .governing_decisions
+            .iter()
+            .filter(|d| seen_decisions.insert((*d).clone()))
+            .collect();
+        if !fresh_decisions.is_empty() {
             out.push_str("Governing Decisions:\n");
-            for d in &self.governing_decisions {
+            for d in fresh_decisions {
                 out.push_str(&format!("  * {d}\n"));
             }
         }
-        if !self.known_pitfalls.is_empty() {
-            out.push_str(&format!(
-                "Known Pitfalls: {}\n",
-                self.known_pitfalls.join(" | ")
-            ));
+        let fresh_pitfalls: Vec<&String> = self
+            .known_pitfalls
+            .iter()
+            .filter(|p| seen_pitfalls.insert((*p).clone()))
+            .collect();
+        if !fresh_pitfalls.is_empty() {
+            let joined = fresh_pitfalls
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            out.push_str(&format!("Known Pitfalls: {joined}\n"));
         }
         if !self.implementors.is_empty() {
             out.push_str(&format!("Implementors ({}):\n", self.implementors.len()));
@@ -441,27 +466,16 @@ fn apply_skeleton_symbols_atomic(
         .filter_map(|(nid, k)| (!new_key_set.contains(&k)).then_some(nid))
         .collect();
 
-    let mut deprecate_keys: Vec<(NodeKind, &str)> =
-        Vec::with_capacity(1 + extra_deprecate_keys.len());
-    if let Ok(st_rec) = db.get_by_key(NodeKind::Generic, WORKSPACE_GRAPH_STATE_KEY) {
-        if let Ok(mut st) = serde_json::from_slice::<WorkspaceGraphState>(&st_rec.payload) {
-            st.version = 0;
-            st.files.remove(rel_path);
-            if let Ok(st_bytes) = serde_json::to_vec(&st) {
-                let next_slot = prepared.len();
-                prepared.push(db.prepare(
-                    WriteRequest::new(NodeKind::Generic, st_bytes)
-                        .with_key(WORKSPACE_GRAPH_STATE_KEY)
-                        .with_importance(64),
-                    next_slot,
-                )?);
-            } else {
-                deprecate_keys.push((NodeKind::Generic, WORKSPACE_GRAPH_STATE_KEY));
-            }
-        } else {
-            deprecate_keys.push((NodeKind::Generic, WORKSPACE_GRAPH_STATE_KEY));
-        }
-    }
+    let mut deprecate_keys: Vec<(NodeKind, &str)> = Vec::with_capacity(extra_deprecate_keys.len());
+    // Mark `WorkspaceGraphState` dirty with a 1-byte marker instead of re-serializing the full
+    // multi-hundred-KiB workspace state blob on every single-file edit.
+    let next_slot = prepared.len();
+    prepared.push(db.prepare(
+        WriteRequest::new(NodeKind::Generic, b"1".to_vec())
+            .with_key(WORKSPACE_GRAPH_DIRTY_KEY)
+            .with_importance(32),
+        next_slot,
+    )?);
     deprecate_keys.extend_from_slice(extra_deprecate_keys);
 
     let _ = db.commit_batch_with_tombstones(&prepared, &stale_ids, &deprecate_keys)?;
@@ -472,7 +486,6 @@ fn apply_skeleton_symbols_atomic(
             .collect();
         prune_deleted_file_symbols_from_bridges(db, rel_path, &live_stripped);
     }
-    let _ = db.maybe_auto_compact();
     Ok(sym_count)
 }
 
@@ -496,6 +509,29 @@ pub fn stage_tentative_file_edit(
     post_edit_bytes: &[u8],
     raw_tokens: u64,
 ) -> Result<(bool, usize, u64)> {
+    stage_tentative_file_edit_with_old_bytes(
+        db,
+        ws_root,
+        target_file,
+        pre_edit_hash,
+        post_edit_bytes,
+        raw_tokens,
+        None,
+    )
+}
+
+/// Same as `stage_tentative_file_edit`, accepting optional pre-read `old_disk_bytes`
+/// (`None` = read from disk; `Some(None)` = new file; `Some(Some(bytes))` = already read)
+/// to eliminate duplicate filesystem reads on the `PreToolUse` hot path.
+pub fn stage_tentative_file_edit_with_old_bytes(
+    db: &LibreDb,
+    ws_root: &Path,
+    target_file: &Path,
+    pre_edit_hash: Option<u64>,
+    post_edit_bytes: &[u8],
+    raw_tokens: u64,
+    pre_read_old_bytes: Option<Option<&[u8]>>,
+) -> Result<(bool, usize, u64)> {
     let rel_path_opt = normalize_safe_workspace_rel_path(ws_root, target_file);
     let should_reconcile_now = if db.is_network_share() {
         rel_path_opt.as_ref().is_some_and(|rel| {
@@ -503,7 +539,7 @@ pub fn stage_tentative_file_edit(
                 .is_ok()
         })
     } else {
-        true
+        db.has_active_key_prefix(NodeKind::WorkingSet, TENTATIVE_EDIT_PREFIX)
     };
     let (promoted_prior, saved_prior) = if should_reconcile_now {
         reconcile_tentative_edits(db, ws_root)?
@@ -526,16 +562,22 @@ pub fn stage_tentative_file_edit(
         return Ok((false, promoted_prior, saved_prior));
     }
 
-    let old_disk_bytes = crate::skeleton::read_bounded_source_file(target_file).ok();
+    let owned_disk_bytes: Option<Vec<u8>>;
+    let old_disk_slice: Option<&[u8]> = match pre_read_old_bytes {
+        Some(slice_opt) => slice_opt,
+        None => {
+            owned_disk_bytes = crate::skeleton::read_bounded_source_file(target_file).ok();
+            owned_disk_bytes.as_deref()
+        }
+    };
     let post_skeleton = FileSkeleton::extract_from_bytes(rel_path.clone(), post_edit_bytes);
     // Exact pre-edit baseline: the bytes currently on disk (`None` = file is being created).
-    let old_skeleton = old_disk_bytes
-        .as_deref()
-        .map(|b| FileSkeleton::extract_from_bytes(rel_path.clone(), b));
+    let old_skeleton =
+        old_disk_slice.map(|b| FileSkeleton::extract_from_bytes(rel_path.clone(), b));
     let touched_symbol_keys = diff_symbol_bodies(&rel_path, old_skeleton.as_ref(), &post_skeleton);
     let added_body_tokens = crate::skeleton::diff_symbol_body_tokens(
         &rel_path,
-        old_disk_bytes.as_deref(),
+        old_disk_slice,
         old_skeleton.as_ref(),
         post_edit_bytes,
         &post_skeleton,
@@ -568,6 +610,9 @@ pub fn stage_tentative_file_edit(
 ///   discards `tentative_edit::<rel_path>` immediately while leaving live `Symbol` contracts untouched.
 /// - If disk bytes changed to a different content hash, syncs live `Symbol` contracts from verified disk bytes.
 pub fn reconcile_tentative_edits(db: &LibreDb, ws_root: &Path) -> Result<(usize, u64)> {
+    if !db.has_active_key_prefix(NodeKind::WorkingSet, TENTATIVE_EDIT_PREFIX) {
+        return Ok((0, 0));
+    }
     let tentative_keys: Vec<(u64, String)> = db
         .list_inodes(Some(NodeKind::WorkingSet), false)
         .into_iter()
@@ -681,7 +726,9 @@ pub fn reconcile_tentative_edits(db: &LibreDb, ws_root: &Path) -> Result<(usize,
         }
     }
 
-    let _ = db.maybe_auto_compact();
+    if promoted_files > 0 {
+        let _ = db.maybe_auto_compact();
+    }
     Ok((promoted_files, avoided_tokens))
 }
 
@@ -779,6 +826,9 @@ pub fn index_workspace_with_exclusions(
     let gov_fp = compute_governance_fingerprint(db);
     let current_git_head = resolve_git_head_oid_fast(root);
     let scan_started_ns = current_unix_ns();
+    let graph_dirty = db
+        .get_by_key(NodeKind::Generic, WORKSPACE_GRAPH_DIRTY_KEY)
+        .is_ok();
     let prev_state_opt: Option<WorkspaceGraphState> = db
         .get_by_key(NodeKind::Generic, WORKSPACE_GRAPH_STATE_KEY)
         .ok()
@@ -791,7 +841,7 @@ pub fn index_workspace_with_exclusions(
     // to catch sub-millisecond same-size edits; once `scan_started_ns` has safely advanced past all
     // smudged `mtime_ns` values, `state.indexed_at_ns` is un-smudged once so all subsequent warm
     // `index` / `impact` / `fim` calls complete in `< 2 ms` with `0` file opens and `0` DB writes!
-    if !force {
+    if !force && !graph_dirty {
         if let Some(ref prev_state) = prev_state_opt {
             let mut state = prev_state.clone();
             if state.version == WORKSPACE_GRAPH_STATE_VERSION
@@ -1640,6 +1690,9 @@ pub fn index_workspace_with_exclusions(
                 .with_importance(64),
         );
     }
+    if graph_dirty {
+        let _ = db.deprecate_key(NodeKind::Generic, WORKSPACE_GRAPH_DIRTY_KEY);
+    }
     let _ = db.maybe_auto_compact();
 
     Ok(WorkspaceIndexReport {
@@ -2173,7 +2226,58 @@ pub fn format_locate_compact(queries: &[String], matches: &[SymbolLocationMatch]
     out
 }
 
-/// Evaluates `query_symbol_impact` across `1..=64` symbols in a single batch call.
+/// Precomputed in-RAM symbol/call-graph/pitfall context shared across all symbols or slices
+/// within a single batched `impact` or `fim` call (`O(N + S)` instead of `O(S * N)`).
+pub struct BatchImpactContext {
+    sym_inodes: Vec<(libredb_core::Inode, Option<String>, Vec<Synapse>)>,
+    reverse_calls: HashMap<u64, Vec<u64>>,
+    reverse_deps: HashMap<u64, Vec<u64>>,
+    bridge_scorer: Option<BridgeScorer>,
+    full_key_by_id: HashMap<u64, String>,
+    co_change_map: BTreeMap<String, Vec<CoChangePartner>>,
+    matured_pitfalls: Vec<crate::learning::LearnedPitfallEntry>,
+}
+
+impl BatchImpactContext {
+    pub fn build(db: &LibreDb) -> Self {
+        let sym_inodes = db.list_inodes(Some(NodeKind::Symbol), false);
+        let mut reverse_calls: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut reverse_deps: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut full_key_by_id: HashMap<u64, String> = HashMap::with_capacity(sym_inodes.len());
+        for (ino, key_opt, syns) in &sym_inodes {
+            if let Some(ref k) = key_opt {
+                full_key_by_id.insert(ino.node_id, k.clone());
+            }
+            for syn in syns {
+                if syn.kind == EdgeKind::Calls {
+                    reverse_calls.entry(syn.target_id).or_default().push(ino.node_id);
+                } else if syn.kind == EdgeKind::DependsOn {
+                    reverse_deps.entry(syn.target_id).or_default().push(ino.node_id);
+                }
+            }
+        }
+        let bridge_scorer = BridgeScorer::from_symbol_inodes(db, &sym_inodes);
+        let co_change_map: BTreeMap<String, Vec<CoChangePartner>> = db
+            .get_by_key(NodeKind::Generic, WORKSPACE_GRAPH_STATE_KEY)
+            .ok()
+            .and_then(|rec| serde_json::from_slice::<WorkspaceGraphState>(&rec.payload).ok())
+            .map(|st| st.co_change_map)
+            .unwrap_or_default();
+        let matured_pitfalls = crate::learning::load_matured_pitfalls(db);
+        Self {
+            sym_inodes,
+            reverse_calls,
+            reverse_deps,
+            bridge_scorer,
+            full_key_by_id,
+            co_change_map,
+            matured_pitfalls,
+        }
+    }
+}
+
+/// Evaluates `query_symbol_impact` across `1..=64` symbols in a single batch call, building the
+/// call-graph/bridge/pitfall context ONCE and reusing it for every query.
 pub fn query_symbols_impact_batch(
     db: &LibreDb,
     symbols: &[String],
@@ -2191,9 +2295,13 @@ pub fn query_symbols_impact_batch(
             }
         }
     }
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = BatchImpactContext::build(db);
     let mut out = Vec::with_capacity(clean.len());
     for q in clean {
-        let reps = query_symbol_impact(db, &q)?;
+        let reps = query_symbol_impact_with_ctx(db, &ctx, &q)?;
         out.push((q, reps));
     }
     Ok(out)
@@ -2217,14 +2325,17 @@ pub fn format_impact_batch_compact(batches: &[(String, Vec<SymbolImpactReport>)]
     out
 }
 
-/// Renders multiple `FimSliceBundle` slices into a single compact response block.
+/// Renders multiple `FimSliceBundle` slices into a single compact response block, deduplicating
+/// repeated `Governing Decisions` and `Known Pitfalls` across slices in the same batch.
 pub fn format_fim_batch_compact(bundles: &[FimSliceBundle]) -> String {
     if bundles.len() == 1 {
         return bundles[0].format_compact();
     }
     let mut out = format!("=== BATCH FIM SLICES ({} slices) ===\n", bundles.len());
+    let mut seen_decisions = HashSet::new();
+    let mut seen_pitfalls = HashSet::new();
     for b in bundles {
-        out.push_str(&b.format_compact());
+        out.push_str(&b.format_compact_dedup(&mut seen_decisions, &mut seen_pitfalls));
     }
     out
 }
@@ -2313,6 +2424,18 @@ pub fn query_symbol_impact(db: &LibreDb, symbol_query: &str) -> Result<Vec<Symbo
     if let Some(ws_root) = infer_agents_ws_root(db) {
         let _ = reconcile_tentative_edits(db, &ws_root);
     }
+    if symbol_query.trim().trim_start_matches("::").is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = BatchImpactContext::build(db);
+    query_symbol_impact_with_ctx(db, &ctx, symbol_query)
+}
+
+pub fn query_symbol_impact_with_ctx(
+    db: &LibreDb,
+    ctx: &BatchImpactContext,
+    symbol_query: &str,
+) -> Result<Vec<SymbolImpactReport>> {
     let raw_q = symbol_query.trim().trim_start_matches("::");
     if raw_q.is_empty() {
         return Ok(Vec::new());
@@ -2345,24 +2468,11 @@ pub fn query_symbol_impact(db: &LibreDb, symbol_query: &str) -> Result<Vec<Symbo
     let q_low = normalized_q.to_lowercase();
     let is_qualified_query = normalized_q.contains("::");
 
-    let sym_inodes = db.list_inodes(Some(NodeKind::Symbol), false);
-
-    // Build reverse `Calls` and `DependsOn` lookups in-memory (`0` disk I/O!).
-    let mut reverse_calls: HashMap<u64, Vec<u64>> = HashMap::new();
-    let mut reverse_deps: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut tier1_exact: Vec<(u64, String)> = Vec::new();
     let mut tier2_ci: Vec<(u64, String)> = Vec::new();
     let mut tier3_substr: Vec<(u64, String)> = Vec::new();
 
-    for (ino, key_opt, syns) in &sym_inodes {
-        for syn in syns {
-            if syn.kind == EdgeKind::Calls {
-                reverse_calls.entry(syn.target_id).or_default().push(ino.node_id);
-            } else if syn.kind == EdgeKind::DependsOn {
-                reverse_deps.entry(syn.target_id).or_default().push(ino.node_id);
-            }
-        }
-
+    for (ino, key_opt, _) in &ctx.sym_inodes {
         let Some(ref full_k) = key_opt else { continue };
         let Some((file_part, raw_sym_part)) = full_k.split_once("::") else { continue };
         let (sym_part, key_sig_opt) = match raw_sym_part.split_once('@') {
@@ -2419,54 +2529,41 @@ pub fn query_symbol_impact(db: &LibreDb, symbol_query: &str) -> Result<Vec<Symbo
     // Rank ambiguous matches (e.g. R8 short method `"a"` across 80 classes) by incoming caller fan-in
     // descending so the highest-impact call-graph hubs always surface first!
     let fan_in_order = |(id_a, k_a): &(u64, String), (id_b, k_b): &(u64, String)| {
-        let ca = reverse_calls.get(id_a).map_or(0, Vec::len)
-            + reverse_deps.get(id_a).map_or(0, Vec::len);
-        let cb = reverse_calls.get(id_b).map_or(0, Vec::len)
-            + reverse_deps.get(id_b).map_or(0, Vec::len);
+        let ca = ctx.reverse_calls.get(id_a).map_or(0, Vec::len)
+            + ctx.reverse_deps.get(id_a).map_or(0, Vec::len);
+        let cb = ctx.reverse_calls.get(id_b).map_or(0, Vec::len)
+            + ctx.reverse_deps.get(id_b).map_or(0, Vec::len);
         cb.cmp(&ca).then_with(|| k_a.cmp(k_b))
     };
     tier1_exact.sort_by(fan_in_order);
     tier2_ci.sort_by(fan_in_order);
     tier3_substr.sort_by(fan_in_order);
-    let bridge_scorer = BridgeScorer::from_symbol_inodes(db, &sym_inodes);
-    let full_key_by_id: HashMap<u64, String> = sym_inodes
-        .iter()
-        .filter_map(|(i, k, _)| Some((i.node_id, k.clone()?)))
-        .collect();
     let matched_ids = compose_tiers_with_bridges(
         db,
         raw_q,
         tier1_exact,
         tier2_ci,
         tier3_substr,
-        bridge_scorer.as_ref(),
-        &full_key_by_id,
+        ctx.bridge_scorer.as_ref(),
+        &ctx.full_key_by_id,
         MissCueSource::Impact,
     );
-
-    let co_change_map: BTreeMap<String, Vec<CoChangePartner>> = db
-        .get_by_key(NodeKind::Generic, WORKSPACE_GRAPH_STATE_KEY)
-        .ok()
-        .and_then(|rec| serde_json::from_slice::<WorkspaceGraphState>(&rec.payload).ok())
-        .map(|st| st.co_change_map)
-        .unwrap_or_default();
 
     const MAX_SERIALIZED_CALLERS: usize = 20;
     const MAX_SERIALIZED_CALLEES: usize = 12;
 
-    let matured_pitfalls = crate::learning::load_matured_pitfalls(db);
     let mut reports = Vec::new();
     for (nid, sym_key) in matched_ids.into_iter().take(12) {
         let rec = db.get(nid)?;
         let contract = String::from_utf8_lossy(&rec.payload).into_owned();
 
-        let mut caller_ids = reverse_calls.get(&nid).cloned().unwrap_or_default();
+        let mut caller_ids = ctx.reverse_calls.get(&nid).cloned().unwrap_or_default();
         let is_member_method = sym_key.matches("::").count() >= 2;
         if is_member_method {
             // Propagate DI callers across implemented interface/trait methods (`Caller -> Interface::m <- Impl::m`)
             for syn in &rec.synapses {
                 if syn.kind == EdgeKind::DependsOn {
-                    if let Some(iface_callers) = reverse_calls.get(&syn.target_id) {
+                    if let Some(iface_callers) = ctx.reverse_calls.get(&syn.target_id) {
                         for &cid in iface_callers {
                             if cid != nid && !caller_ids.contains(&cid) {
                                 caller_ids.push(cid);
@@ -2480,7 +2577,7 @@ pub fn query_symbol_impact(db: &LibreDb, symbol_query: &str) -> Result<Vec<Symbo
         let (prod_ids, test_ids): (Vec<u64>, Vec<u64>) = caller_ids
             .into_iter()
             .partition(|cid| {
-                !full_key_by_id
+                !ctx.full_key_by_id
                     .get(cid)
                     .is_some_and(|k| is_test_symbol_key(k))
             });
@@ -2501,7 +2598,7 @@ pub fn query_symbol_impact(db: &LibreDb, symbol_query: &str) -> Result<Vec<Symbo
             .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
             .collect();
 
-        let mut imp_ids = reverse_deps.get(&nid).cloned().unwrap_or_default();
+        let mut imp_ids = ctx.reverse_deps.get(&nid).cloned().unwrap_or_default();
         imp_ids.truncate(MAX_SERIALIZED_CALLERS);
         let (imp_recs, _) = db.get_many_coalesced(&imp_ids)?;
         let implementors: Vec<String> = imp_recs
@@ -2542,7 +2639,7 @@ pub fn query_symbol_impact(db: &LibreDb, symbol_query: &str) -> Result<Vec<Symbo
 
         let mut co_changed_files = Vec::new();
         if let Some((sym_file, _)) = sym_key.split_once("::") {
-            if let Some(partners) = co_change_map.get(sym_file) {
+            if let Some(partners) = ctx.co_change_map.get(sym_file) {
                 for p in partners.iter().take(3) {
                     let p_prefix = format!("{} ::", p.rel_path);
                     let already_linked = callers.iter().any(|c| c.starts_with(&p_prefix))
@@ -2569,7 +2666,7 @@ pub fn query_symbol_impact(db: &LibreDb, symbol_query: &str) -> Result<Vec<Symbo
             }
         }
 
-        let known_pitfalls = collect_symbol_pitfalls(&matured_pitfalls, &sym_key);
+        let known_pitfalls = collect_symbol_pitfalls(&ctx.matured_pitfalls, &sym_key);
 
         reports.push(SymbolImpactReport {
             node_id: nid,
@@ -2659,6 +2756,9 @@ fn collect_symbol_pitfalls(
 
     let mut out = Vec::new();
     for p in matured {
+        if crate::learning::is_ambient_typo_pitfall(p) {
+            continue;
+        }
         let matches = p.affected_symbols.iter().any(|raw_s| {
             let cs = clean_sym_key_ref(raw_s);
             if cs == clean_target {
@@ -2697,13 +2797,80 @@ pub fn extract_fim_slice(
     if let Some(ref ws_root) = ws_root_opt {
         let _ = reconcile_tentative_edits(db, ws_root);
     }
+    let ctx = BatchImpactContext::build(db);
     let raw_bytes = crate::skeleton::read_bounded_source_file(file_path)?;
-    let text = String::from_utf8_lossy(&raw_bytes);
+    let label = normalize_workspace_display_label(ws_root_opt.as_deref(), file_path);
+    let (skel, _) = FileSkeleton::index_or_get_cached_bytes(db, label.clone(), &raw_bytes)?;
+    extract_fim_slice_with_ctx(
+        db,
+        ws_root_opt.as_deref(),
+        &ctx,
+        file_path,
+        &label,
+        &raw_bytes,
+        &skel,
+        symbol_name,
+        center_line,
+        context_pad,
+    )
+}
+
+/// Extracts `1..=32` FIM slices in a single pass, sharing one `BatchImpactContext` and reading
+/// + parsing each distinct source file only once.
+pub fn extract_fim_slices_batch(
+    db: &LibreDb,
+    requests: &[(PathBuf, Option<String>, Option<usize>, usize)],
+) -> Result<Vec<FimSliceBundle>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ws_root_opt = infer_agents_ws_root(db);
+    if let Some(ref ws_root) = ws_root_opt {
+        let _ = reconcile_tentative_edits(db, ws_root);
+    }
+    let ctx = BatchImpactContext::build(db);
+    let mut file_cache: HashMap<PathBuf, (String, Vec<u8>, FileSkeleton)> = HashMap::new();
+    let mut out = Vec::with_capacity(requests.len().min(MAX_BATCH_FIM_SLICES));
+    for (file_path, sym_opt, line_opt, pad) in requests.iter().take(MAX_BATCH_FIM_SLICES) {
+        if !file_cache.contains_key(file_path) {
+            let raw_bytes = crate::skeleton::read_bounded_source_file(file_path)?;
+            let label = normalize_workspace_display_label(ws_root_opt.as_deref(), file_path);
+            let (skel, _) = FileSkeleton::index_or_get_cached_bytes(db, label.clone(), &raw_bytes)?;
+            file_cache.insert(file_path.clone(), (label, raw_bytes, skel));
+        }
+        let (label, raw_bytes, skel) = &file_cache[file_path];
+        out.push(extract_fim_slice_with_ctx(
+            db,
+            ws_root_opt.as_deref(),
+            &ctx,
+            file_path,
+            label,
+            raw_bytes,
+            skel,
+            sym_opt.as_deref(),
+            *line_opt,
+            *pad,
+        )?);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_fim_slice_with_ctx(
+    db: &LibreDb,
+    ws_root_opt: Option<&Path>,
+    ctx: &BatchImpactContext,
+    file_path: &Path,
+    label: &str,
+    raw_bytes: &[u8],
+    skel: &FileSkeleton,
+    symbol_name: Option<&str>,
+    center_line: Option<usize>,
+    context_pad: usize,
+) -> Result<FimSliceBundle> {
+    let text = String::from_utf8_lossy(raw_bytes);
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
-    let label = normalize_workspace_display_label(ws_root_opt.as_deref(), file_path);
-
-    let (skel, _) = FileSkeleton::index_or_get_cached_bytes(db, label.clone(), &raw_bytes)?;
 
     let (win_start, win_end, matched_sym, matched_impact_query) = if let Some(sym_q) = symbol_name {
         let q_low = sym_q.to_lowercase();
@@ -2763,7 +2930,7 @@ pub fn extract_fim_slice(
     let mut governing = Vec::new();
     let mut known_pitfalls = Vec::new();
     if let Some(ref scoped_q) = matched_impact_query {
-        if let Ok(impacts) = query_symbol_impact(db, scoped_q) {
+        if let Ok(impacts) = query_symbol_impact_with_ctx(db, ctx, scoped_q) {
             let best = impacts
                 .iter()
                 .find(|r| label.ends_with(r.symbol_key.split_once("::").map_or("", |(f, _)| f)))
@@ -2778,34 +2945,32 @@ pub fn extract_fim_slice(
             }
         }
     }
-    if known_pitfalls.is_empty() {
-        let matured = crate::learning::load_matured_pitfalls(db);
-        if !matured.is_empty() {
-            let rel_target = ws_root_opt
-                .as_deref()
-                .and_then(|ws| normalize_safe_workspace_rel_path(ws, file_path))
-                .unwrap_or_else(|| label.clone());
-            if let Some(ref qn) = matched_sym {
-                let candidate_key = format!("{rel_target}::{qn}");
-                known_pitfalls = collect_symbol_pitfalls(&matured, &candidate_key);
-            }
-            if known_pitfalls.is_empty() {
-                let prefix = format!("{rel_target}::");
-                for p in &matured {
-                    let file_hit = p.affected_symbols.iter().any(|raw_s| {
-                        let cs = clean_sym_key_ref(raw_s);
-                        cs == rel_target
-                            || cs.starts_with(&prefix)
-                            || label.ends_with(cs.split_once("::").map_or(cs, |(f, _)| f))
-                    });
-                    if file_hit {
-                        known_pitfalls.push(format!(
-                            "[{} conf={:.2}] {}",
-                            p.id, p.confidence, p.directive
-                        ));
-                        if known_pitfalls.len() >= 3 {
-                            break;
-                        }
+    if known_pitfalls.is_empty() && !ctx.matured_pitfalls.is_empty() {
+        let rel_target = ws_root_opt
+            .and_then(|ws| normalize_safe_workspace_rel_path(ws, file_path))
+            .unwrap_or_else(|| label.to_owned());
+        if let Some(ref qn) = matched_sym {
+            let candidate_key = format!("{rel_target}::{qn}");
+            known_pitfalls = collect_symbol_pitfalls(&ctx.matured_pitfalls, &candidate_key);
+        }
+        // Only attach file-scoped pitfalls explicitly bound to the file path itself (no `::symbol`
+        // suffix) so unrelated symbol pitfalls never bleed onto every slice in a large file.
+        if known_pitfalls.is_empty() {
+            for p in &ctx.matured_pitfalls {
+                if crate::learning::is_ambient_typo_pitfall(p) {
+                    continue;
+                }
+                let explicit_file_hit = p.affected_symbols.iter().any(|raw_s| {
+                    let cs = clean_sym_key_ref(raw_s);
+                    !cs.contains("::") && (cs == rel_target || label.ends_with(cs))
+                });
+                if explicit_file_hit {
+                    known_pitfalls.push(format!(
+                        "[{} conf={:.2}] {}",
+                        p.id, p.confidence, p.directive
+                    ));
+                    if known_pitfalls.len() >= 3 {
+                        break;
                     }
                 }
             }
@@ -2813,7 +2978,7 @@ pub fn extract_fim_slice(
     }
 
     Ok(FimSliceBundle {
-        file_label: label,
+        file_label: label.to_owned(),
         target_symbol: matched_sym,
         window_start_line: win_start,
         window_end_line: win_end,

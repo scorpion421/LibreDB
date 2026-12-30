@@ -3,7 +3,8 @@
 
 #[cfg(any(feature = "git-automation", test))]
 use super::seals::{
-    check_global_trust_sync, has_config_key_fail_closed, is_workspace_memory_trusted,
+    check_global_trust_sync, has_config_key_fail_closed, is_mcp_untrusted_workspaces_allowed,
+    is_workspace_memory_trusted, is_workspace_path_authorized_synced,
 };
 use super::*;
 use std::path::Component;
@@ -70,9 +71,20 @@ pub fn check_tool_write_path_policy_with_base(
             );
         }
         if let Some(reason) = check_credential_store_path(&slash_low, custom_protected) {
-            return Some(format!(
-                "Writing to sensitive credential/key/control-plane path is blocked ({reason})."
-            ));
+            let is_synthetic_pem = (slash_low.ends_with(".pem") || slash_low.ends_with(".key"))
+                && !slash_low.ends_with(".vault.key")
+                && !slash_low.contains("/.ssh/")
+                && !slash_low.contains("/.gnupg/")
+                && !slash_low.contains("/.aws/")
+                && !slash_low.contains("/.azure/")
+                && !slash_low.contains("/.kube/")
+                && !slash_low.contains("/.gemini/config/credentials/")
+                && libredb_cognitive::is_synthetic_test_fixture_path(&slash_low);
+            if !is_synthetic_pem {
+                return Some(format!(
+                    "Writing to sensitive credential/key/control-plane path is blocked ({reason})."
+                ));
+            }
         }
     }
     None
@@ -508,9 +520,11 @@ pub fn is_safe_auto_git_dir(global_db: Option<&LibreDb>, project_root: &Path) ->
     let Ok(false) = has_config_key_fail_closed(gdb, &format!("trust:revoked::{norm}")) else {
         return false;
     };
-    let Ok(true) = has_config_key_fail_closed(gdb, &format!("trust:allowed::{norm}")) else {
+    let path_ok = is_workspace_path_authorized_synced(gdb, &canon_root)
+        || is_mcp_untrusted_workspaces_allowed(gdb);
+    if !path_ok {
         return false;
-    };
+    }
     is_workspace_memory_trusted(Some(gdb), &canon_root)
 }
 

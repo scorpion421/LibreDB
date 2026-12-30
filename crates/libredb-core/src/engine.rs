@@ -272,6 +272,122 @@ impl LibreDb {
         self.file_path.as_deref()
     }
 
+    /// Returns the current monotonic commit sequence number from the in-RAM superblock.
+    pub fn commit_seq(&self) -> u64 {
+        self.state.read().superblock.commit_seq
+    }
+
+    /// Returns the current monotonic compaction counter from the in-RAM superblock.
+    pub fn compaction_count(&self) -> u64 {
+        self.state.read().superblock.compaction_count
+    }
+
+    /// Checks in RAM (zero allocations, zero disk I/O) whether any active keyed node of `kind`
+    /// has a key beginning with `prefix`.
+    pub fn has_active_key_prefix(&self, kind: NodeKind, prefix: &str) -> bool {
+        let snap = self.state.read();
+        snap.key_dir
+            .keys()
+            .any(|(k, key)| *k == kind && key.starts_with(prefix))
+    }
+
+    /// Computes a deterministic, zero-disk-I/O in-RAM fingerprint over all active sealed cognitive
+    /// inodes (`Rule`, `Skill`, `SkillSection`, `SynonymCluster`, `AgentTemplate`, `Decision`,
+    /// `Fact`, `Task`, `TaskVerification`, `Handoff`, `Snapshot`, `CompactionCheckpoint`, and
+    /// `Config` including `sys::trust_seals`). Invariant across `WorkingSet`, `Symbol`, `Generic`,
+    /// `TranscriptCursor`, and `QuotaEvent` mutations.
+    pub fn cognitive_metadata_fingerprint(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        #[inline]
+        fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        }
+        let snap = self.state.read();
+        let mut ids: Vec<u64> = snap
+            .inodes
+            .iter()
+            .filter_map(|(&nid, ino)| {
+                if !ino.flags.is_live_active() {
+                    return None;
+                }
+                let is_cognitive = matches!(
+                    ino.kind,
+                    NodeKind::Rule
+                        | NodeKind::Skill
+                        | NodeKind::SkillSection
+                        | NodeKind::SynonymCluster
+                        | NodeKind::AgentTemplate
+                        | NodeKind::Decision
+                        | NodeKind::Fact
+                        | NodeKind::Task
+                        | NodeKind::TaskVerification
+                        | NodeKind::Handoff
+                        | NodeKind::Snapshot
+                        | NodeKind::CompactionCheckpoint
+                        | NodeKind::Config
+                );
+                is_cognitive.then_some(nid)
+            })
+            .collect();
+        ids.sort_unstable();
+
+        let mut h = mix_bytes(FNV_OFFSET, &(ids.len() as u64).to_le_bytes());
+        for nid in ids {
+            let Some(ino) = snap.inodes.get(&nid) else {
+                continue;
+            };
+            h = mix_bytes(h, &ino.node_id.to_le_bytes());
+            h = mix_bytes(h, &[ino.kind as u8, ino.importance, ino.flags.0]);
+            h = mix_bytes(h, &ino.token_count.to_le_bytes());
+            h = mix_bytes(h, &ino.created_ns.to_le_bytes());
+            h = mix_bytes(h, &ino.updated_ns.to_le_bytes());
+            h = mix_bytes(h, &ino.generation.to_le_bytes());
+            h = mix_bytes(h, &ino.key_hash.to_le_bytes());
+            match ino.storage {
+                InodeStorage::Inline { len, bytes } => {
+                    h = mix_bytes(h, &[0u8, len]);
+                    let n = (len as usize).min(bytes.len());
+                    h = mix_bytes(h, &bytes[..n]);
+                }
+                InodeStorage::Extent {
+                    data_offset,
+                    raw_len,
+                    stored_len,
+                    data_crc32,
+                    edge_extent_offset,
+                    edge_overflow_count,
+                    ..
+                } => {
+                    h = mix_bytes(h, &[1u8]);
+                    h = mix_bytes(h, &data_offset.to_le_bytes());
+                    h = mix_bytes(h, &raw_len.to_le_bytes());
+                    h = mix_bytes(h, &stored_len.to_le_bytes());
+                    h = mix_bytes(h, &data_crc32.to_le_bytes());
+                    h = mix_bytes(h, &edge_extent_offset.to_le_bytes());
+                    h = mix_bytes(h, &edge_overflow_count.to_le_bytes());
+                }
+            }
+            if let Some((_, k)) = snap.reverse_keys.get(&nid) {
+                h = mix_bytes(h, &(k.len() as u64).to_le_bytes());
+                h = mix_bytes(h, k.as_bytes());
+            } else {
+                h = mix_bytes(h, &0u64.to_le_bytes());
+            }
+            let syns = collect_node_synapses(&snap, ino);
+            h = mix_bytes(h, &(syns.len() as u64).to_le_bytes());
+            for s in syns {
+                h = mix_bytes(h, &[s.kind as u8, s.weight]);
+                h = mix_bytes(h, &s.target_id.to_le_bytes());
+            }
+        }
+        h
+    }
+
     /// Returns true if the backing file resides on a remote SMB/NFS network share.
     pub fn is_network_share(&self) -> bool {
         self.backend.is_network_share()
@@ -2172,12 +2288,16 @@ impl LibreDb {
         self.compact_with_options(false)
     }
 
-    /// Automatically runs a non-pruning Gravity Compaction if the uncompacted delta tail
-    /// exceeds `1 MiB` (or `512 KiB` with `>= 32` superseded/tombstoned Inodes, or `>= 64`
-    /// uncompacted superseded/tombstoned Inodes representing `>= 50%` of total Inode slots).
+    /// Automatically runs a non-pruning Gravity Compaction using thresholds scaled proportionally
+    /// to live snapshot size so multi-megabyte workspace databases avoid repeated full-file rewrite
+    /// amplification while tiny databases remain tidy.
     pub fn maybe_auto_compact(&self) -> Result<bool> {
         let should_compact = {
             let snap = self.state.read();
+            let live_bytes = snap
+                .superblock
+                .delta_start_offset
+                .saturating_sub(DATA_REGION_START);
             let delta_bytes = snap
                 .superblock
                 .data_tail_offset
@@ -2189,12 +2309,23 @@ impl LibreDb {
                     !ino.flags.is_live_active() && !ino.flags.contains(NodeFlags::COLD_ARCHIVE)
                 })
                 .count();
-            if delta_bytes >= 1_048_576 {
+            let (delta_cap, stale_delta_cap, stale_min, ratio_min) = if live_bytes >= 2_097_152 {
+                (
+                    (live_bytes / 2).clamp(4_194_304, 33_554_432),
+                    (live_bytes / 4).clamp(2_097_152, 16_777_216),
+                    256usize,
+                    256usize,
+                )
+            } else {
+                (1_048_576u64, 524_288u64, 32usize, 64usize)
+            };
+            if delta_bytes >= delta_cap {
                 true
-            } else if delta_bytes >= 524_288 && uncompacted_stale >= 32 {
+            } else if delta_bytes >= stale_delta_cap && uncompacted_stale >= stale_min {
                 true
             } else {
-                uncompacted_stale >= 64 && uncompacted_stale.saturating_mul(2) >= snap.inodes.len()
+                uncompacted_stale >= ratio_min
+                    && uncompacted_stale.saturating_mul(2) >= snap.inodes.len()
             }
         };
         if should_compact {
@@ -2233,13 +2364,29 @@ impl LibreDb {
 
         let mut plan_inodes = old_snap.inodes.clone();
         if prune_all_cold {
+            const TTL_30_DAYS_NS: u64 = 30 * 86_400 * 1_000_000_000;
+            const TTL_7_DAYS_NS: u64 = 7 * 86_400 * 1_000_000_000;
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+
             for (&nid, inode) in &mut plan_inodes {
                 if !inode.flags.is_live_active() {
                     continue;
                 }
                 let key_opt = old_snap.reverse_keys.get(&nid).map(|(_, k)| k.as_str());
+                let age_ns = now_ns.saturating_sub(inode.updated_ns);
                 let should_prune = match inode.kind {
                     NodeKind::QuotaEvent => true,
+                    NodeKind::TranscriptCursor => inode.updated_ns > 0 && age_ns > TTL_30_DAYS_NS,
+                    NodeKind::WorkingSet => {
+                        let is_short_ephemeral = key_opt.is_some_and(|k| {
+                            k.starts_with("session_delta::") || k.starts_with("tentative_edit::")
+                        });
+                        inode.updated_ns > 0
+                            && ((is_short_ephemeral && age_ns > TTL_7_DAYS_NS)
+                                || age_ns > TTL_30_DAYS_NS)
+                    }
                     NodeKind::Generic => key_opt.is_some_and(|k| {
                         k.starts_with("sqlite_mirror::") || k.starts_with("sqlite_row:")
                     }),
@@ -3211,6 +3358,94 @@ mod tests {
             (threads * 16).to_string()
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v260_cognitive_fingerprint_key_prefix_and_compaction_invariants() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "libredb_v260_core_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("v260.ldb");
+        let db = LibreDb::open(&db_path).unwrap();
+
+        let fp0 = db.cognitive_metadata_fingerprint();
+        let seq0 = db.commit_seq();
+        assert!(!db.has_active_key_prefix(NodeKind::WorkingSet, "tentative_edit::"));
+
+        // Non-cognitive operational writes MUST leave `cognitive_metadata_fingerprint()` unchanged!
+        db.put(
+            WriteRequest::new(NodeKind::WorkingSet, b"edit_state".to_vec())
+                .with_key("tentative_edit::src/lib.rs"),
+        )
+        .unwrap();
+        assert!(db.has_active_key_prefix(NodeKind::WorkingSet, "tentative_edit::"));
+        db.put(
+            WriteRequest::new(NodeKind::Symbol, b"fn alpha()".to_vec())
+                .with_key("src/lib.rs::alpha"),
+        )
+        .unwrap();
+        db.put(
+            WriteRequest::new(NodeKind::TranscriptCursor, b"{}".to_vec())
+                .with_key("sys::transcript_epoch::cid1"),
+        )
+        .unwrap();
+        db.put(
+            WriteRequest::new(NodeKind::Generic, b"{}".to_vec())
+                .with_key("sys::learning_counters"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.cognitive_metadata_fingerprint(),
+            fp0,
+            "Operational WorkingSet/Symbol/Cursor/Generic writes must not alter cognitive_metadata_fingerprint"
+        );
+        assert!(db.commit_seq() > seq0);
+
+        // Deprecating the tentative edit clears `has_active_key_prefix` in O(1) RAM:
+        db.deprecate_key(NodeKind::WorkingSet, "tentative_edit::src/lib.rs")
+            .unwrap();
+        assert!(!db.has_active_key_prefix(NodeKind::WorkingSet, "tentative_edit::"));
+
+        // Cognitive writes (Fact, Decision, sys::trust_seals) MUST change the fingerprint!
+        db.put(
+            WriteRequest::new(NodeKind::Fact, b"active_version = 2.6.0".to_vec())
+                .with_key("active_version"),
+        )
+        .unwrap();
+        let fp1 = db.cognitive_metadata_fingerprint();
+        assert_ne!(fp1, fp0, "Fact write must change cognitive_metadata_fingerprint");
+
+        db.put(
+            WriteRequest::new(NodeKind::Config, b"seal-blob".to_vec())
+                .with_key("sys::trust_seals"),
+        )
+        .unwrap();
+        let fp2 = db.cognitive_metadata_fingerprint();
+        assert_ne!(
+            fp2, fp1,
+            "sys::trust_seals write must change cognitive_metadata_fingerprint"
+        );
+
+        let comp_before = db.compaction_count();
+        let _ = db.compact_with_options(true).unwrap();
+        assert!(db.compaction_count() > comp_before);
+        // Active Fact survives compaction intact:
+        assert_eq!(
+            db.get_by_key(NodeKind::Fact, "active_version")
+                .unwrap()
+                .payload,
+            b"active_version = 2.6.0"
+        );
+
+        drop(db);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

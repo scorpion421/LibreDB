@@ -241,6 +241,7 @@ Core Storage & Graph Commands:
   libredb trace <db.ldb> <node_id> [--depth <n>]
   libredb recall <db.ldb> <seed_id> [--hops <n>] [--budget <tokens>]
   libredb compact <db.ldb> [--prune]
+  libredb consolidate [<dir_or_db.ldb>] [--cwd <dir> | --project <dir>] [--json] [--global <customizations.ldb>]
   libredb stats | status [<db.ldb>] [--project <dir> | --cwd <dir>] [--json] [--global <customizations.ldb>]
   libredb verify <db.ldb>
   libredb bench [--suite kernel|full|audit|learning] [--workspace <dir> | --project <dir> | --cwd <dir>] [--filter <p1,p2>] [--ext <e1,e2>] [--max-files <n>] [--nodes <n>] [--threads <t>] [--json]
@@ -2713,6 +2714,85 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 rep.cold_nodes_archived
             );
         }
+        "consolidate" => {
+            let cli = CliSpec::new(
+                "consolidate",
+                "libredb consolidate [<dir_or_db.ldb>] [--project <dir>] [--json] [--global <customizations.ldb>]",
+            )
+            .positionals(0, Some(1))
+            .allow_global()
+            .switches(&["--json"])
+            .values(&["--project"])
+            .alias("--cwd", "--project")
+            .parse(sub_args)?;
+            let t0 = Instant::now();
+            let (db_path, ws_root_opt) = if let Some(raw) = cli.positionals.first() {
+                let p = PathBuf::from(raw);
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ldb"))
+                {
+                    let ws_opt = p
+                        .parent()
+                        .filter(|par| par.file_name().is_some_and(|n| n == ".agents"))
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf);
+                    (p, ws_opt)
+                } else {
+                    (p.join(".agents").join("memory.ldb"), Some(p))
+                }
+            } else {
+                let ws_dir = cli
+                    .path_value("--project")
+                    .or_else(|| env::current_dir().ok())
+                    .ok_or("Could not resolve workspace directory for 'consolidate'")?;
+                (ws_dir.join(".agents").join("memory.ldb"), Some(ws_dir))
+            };
+            if !db_path.is_file() {
+                return Err(format!("Database '{}' does not exist.", db_path.display()).into());
+            }
+            ensure_valid_cli_db_path(&db_path)?;
+            let gdb_opt = hooks::open_global_ldb_checked(cli.global_deref())?;
+            let seal_guard =
+                security::PreMutationSealGuard::verify_before_write(gdb_opt.as_deref(), &db_path)?;
+            let db = Arc::new(LibreDb::open(&db_path)?);
+            let bytes_before = db.stats()?.file_bytes;
+            let crep = libredb_cognitive::consolidate_workspace_memory(&db, ws_root_opt.as_deref())?;
+            let mut cog = CognitiveEngine::open_db(Arc::clone(&db))?;
+            cog.save_index_snapshot()?;
+            let comp = db.compact_with_options(true)?;
+            seal_guard.reseal_after_write(gdb_opt.as_deref(), &db)?;
+            if cli.has_switch("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "database": security::strip_verbatim_prefix(&db_path),
+                        "bytes_before": bytes_before,
+                        "bytes_after": comp.bytes_after,
+                        "version_facts_merged": crep.version_facts_merged,
+                        "repo_path_facts_merged": crep.repo_path_facts_merged,
+                        "snapshots_pruned": crep.snapshots_pruned,
+                        "typo_pitfalls_pruned": crep.typo_pitfalls_pruned,
+                        "orphaned_working_set_pruned": crep.orphaned_working_set_pruned,
+                        "cold_nodes_archived": comp.cold_nodes_archived,
+                    }))?
+                );
+            } else {
+                println!(
+                    "[OK] Consolidated '{}' in {:.2} ms: {} -> {} bytes (version_facts_merged={}, repo_path_merged={}, snapshots_pruned={}, typo_pitfalls_pruned={}, orphaned_ws_pruned={}, cold_pruned={})",
+                    security::strip_verbatim_prefix(&db_path).display(),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    bytes_before,
+                    comp.bytes_after,
+                    crep.version_facts_merged,
+                    crep.repo_path_facts_merged,
+                    crep.snapshots_pruned,
+                    crep.typo_pitfalls_pruned,
+                    crep.orphaned_working_set_pruned,
+                    comp.cold_nodes_archived
+                );
+            }
+        }
         cmd @ ("stats" | "status") => {
             let cli = CliSpec::new(
                 cmd,
@@ -3412,20 +3492,37 @@ pub(crate) fn modernize_global_db_with_options(
     if gdb.deprecate_key(NodeKind::Generic, "sqlite_mirror::central")? {
         deprecated_legacy += 1;
     }
-    for legacy_model_rule in [
+    // Retire all 21 unprefixed v1 legacy rules (including SQLite/FTS5 `project-memory` and
+    // superseded prose duplicates already covered by `AGENTS.md` and compact reflexes), never
+    // touching organization-defined `rule:global::*` keys.
+    const LEGACY_V1_UNPREFIXED_RULES: &[&str] = &[
         "rule:global::adaptive-model-concurrency-quota-routing",
         "adaptive-model-concurrency-quota-routing",
-    ] {
-        if gdb.deprecate_key(NodeKind::Rule, legacy_model_rule)? {
+        "project-memory",
+        "token-efficiency",
+        "semver-versioning",
+        "proactive-error-reporting",
+        "communication-style",
+        "global-formatting",
+        "no-deppenbindestrich",
+        "sentence-case-headings",
+        "scripting-rules",
+        "readme-shields-badges-header",
+        "clickable-gitea-github-links",
+        "identical-gitea-github-release-notes",
+        "gitea-antigravity-normal-user",
+        "gitea-repository-collision-guard",
+        "manual-github-sync-policy",
+        "local-admin",
+        "no-server-scheduled-tasks-or-temp-scripts",
+        "it-expert-level",
+        "flutter-flutter-hot-reload",
+        "flutter-hot_reload",
+    ];
+    for legacy_rule in LEGACY_V1_UNPREFIXED_RULES {
+        if gdb.deprecate_key(NodeKind::Rule, legacy_rule)? {
             deprecated_legacy += 1;
         }
-    }
-    if gdb
-        .get_by_key(NodeKind::Rule, "rule:stack:flutter::flutter-hot_reload")
-        .is_ok()
-        && gdb.deprecate_key(NodeKind::Rule, "flutter-hot_reload")?
-    {
-        deprecated_legacy += 1;
     }
 
     // Purge legacy SQLite telemetry bloat (`QuotaEvent` and `TranscriptCursor`) from global customizations.ldb

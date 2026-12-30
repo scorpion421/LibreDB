@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-30
+
+### Added
+- **Workspace memory consolidation (`libredb consolidate [<dir_or_db.ldb>]`)**: Cleans existing project memory databases in one sealed command by merging duplicate version and repository-path facts, capping rolling milestone snapshots at the five most recent entries, pruning one-off compiler-typo pitfalls while keeping recurring and structural bug patterns, removing expired operational entries, and compacting the database while preserving its `HMAC-SHA256` workspace trust seal.
+- **Direct fact deprecation and task closure in `MCP` memory commits (`libredb_memorize`)**: Adds optional `deprecate_facts` and `close_tasks` lists to `libredb_memorize` so assistants can retire superseded facts and completed tasks cleanly in the same atomic commit instead of accumulating stale entries across long sessions.
+- **Read-only external directory inspection on personal installs (`--profile personal`, `MCP` `libredb_code`)**: Enables `skeleton`, `fim`, and `grep` to inspect read-only external SDKs, crates, or dependency directories outside registered workspaces in memory without creating `.agents/` folders, while keeping `.env`, credentials, SSH/GPG stores, and system control-plane directories strictly blocked. Enterprise `--profile neutral` installations remain allowlist-only.
+- **Multi-crate workspace topology summary (`PreInvocation` hook)**: Surfaces a compact one-line crate overview in project startup context whenever a `Cargo.toml` workspace spans four or more crates, reducing cold-start directory exploration turns.
+
+### Changed
+- **Major hot-path speedup for `MCP` queries, hooks, and file edits**: Memoizes verified workspace seals in RAM against an in-memory cognitive metadata fingerprint, caches workspace allowlists and Git index metadata, caches the telemetry database handle with deferred flush, removes redundant file reads and lock acquisitions on `PreToolUse`, and releases the `MCP` state mutex during heavy `grep`, `diff`, and `index` scans. Multi-match `grep` queries and mid-turn `PreInvocation` callbacks now execute with zero redundant trust re-verifications or disk fsyncs.
+- **Cleaner, higher-signal memory hydration and code-graph output**: Stores snapshots on a rolling five-entry window, consolidates version fact aliases automatically on write and on `libredb git-release`, suppresses one-off compiler-typo pitfalls from ambient `fim` and `impact` headers while keeping explicit error-recovery recall intact, deduplicates repeated pitfalls and governing decisions across batched `fim` slices, filters closed tasks and repeated version-series facts out of `PreInvocation` hydration, and uses strict word-boundary identifier matching when linking decisions to symbols.
+- **Proportional auto-compaction and bounded operational retention**: Scales automatic compaction thresholds proportionally on larger databases (`>= 2 MiB`) to prevent compaction loops on active repositories, and prunes expired operational cursors and working-set deltas during compaction without affecting sealed memory integrity.
+- **Pragmatic guardrail precision on personal installs (`--profile personal`)**: Restricts prose style checks (dashes, emojis, and German compound checks) to prose files so source code edits are never falsely blocked, exempts English technical prefixes before German nouns while still catching genuine hyphen-split German compounds, parses command segments before checking for forced SemVer tags, permits read-only `rg`/`git` search pipelines and synthetic test-fixture `.pem` files under test directories, and retires legacy v1 global rules during `libredb modernize-global`.
+- **Honest token-savings attribution (`libredb savings`)**: Moves background symbol-shift index updates out of headline token-savings totals into a dedicated `Index freshness shifts` line, stops inflating deduplication counts on mid-turn tool callbacks, attributes multi-workspace transcripts to the dominant project where tool work occurred, records realistic `libredb_pulse` candidate baselines, and collapses `-extra` reasoning-effort suffixes onto the base model family for KV-cache tracking.
+
+### Fixed
+- **Correct workspace anchoring for `PreInvocation` and omitted-`cwd` `MCP` calls**: Tracks the last verified workspace per conversation ID so sessions working across sibling projects hydrate and query the active project rather than falling back to the first open IDE folder.
+- **Accurate `Pre-Compact` token accounting and zero-error cursor hygiene**: Records actual emitted tokens when a pre-compaction reminder fires and skips unnecessary transcript cursor writes when zero new error diagnostics were harvested.
+
 ## [2.5.5] - 2026-12-07
 
 ### Added

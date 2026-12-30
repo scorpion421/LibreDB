@@ -13,12 +13,13 @@ use libredb_core::crc::{count_tokens_exact, hash_key};
 use libredb_core::{LibreDb, NodeKind, WriteRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum lookback window (`10` years) accepted by `libredb savings --days` and MCP `savings`.
@@ -62,6 +63,8 @@ pub struct SavingsMetrics {
     pub hook_hydrated_turns: u64,
     pub hook_dedup_skipped_turns: u64,
     pub hook_symbol_shifts: u64,
+    #[serde(default)]
+    pub hook_symbol_shift_tokens: u64,
     pub hook_baseline_tokens: u64,
     pub hook_emitted_tokens: u64,
 
@@ -119,6 +122,9 @@ impl SavingsMetrics {
             .hook_dedup_skipped_turns
             .saturating_add(rhs.hook_dedup_skipped_turns);
         self.hook_symbol_shifts = self.hook_symbol_shifts.saturating_add(rhs.hook_symbol_shifts);
+        self.hook_symbol_shift_tokens = self
+            .hook_symbol_shift_tokens
+            .saturating_add(rhs.hook_symbol_shift_tokens);
         self.hook_baseline_tokens = self
             .hook_baseline_tokens
             .saturating_add(rhs.hook_baseline_tokens);
@@ -165,6 +171,9 @@ impl SavingsMetrics {
                 .hook_dedup_skipped_turns
                 .max(rhs.hook_dedup_skipped_turns),
             hook_symbol_shifts: self.hook_symbol_shifts.max(rhs.hook_symbol_shifts),
+            hook_symbol_shift_tokens: self
+                .hook_symbol_shift_tokens
+                .max(rhs.hook_symbol_shift_tokens),
             hook_baseline_tokens: self.hook_baseline_tokens.max(rhs.hook_baseline_tokens),
             hook_emitted_tokens: self.hook_emitted_tokens.max(rhs.hook_emitted_tokens),
 
@@ -367,7 +376,8 @@ impl TelemetryEvent {
             } => {
                 if dedup_skipped {
                     delta.hook_dedup_skipped_turns = 1;
-                    delta.hook_baseline_tokens = baseline_tokens;
+                    delta.hook_baseline_tokens = baseline_tokens.max(emitted_tokens);
+                    delta.hook_emitted_tokens = emitted_tokens;
                 } else {
                     delta.hook_hydrated_turns = 1;
                     delta.hook_baseline_tokens = baseline_tokens.max(emitted_tokens);
@@ -377,8 +387,10 @@ impl TelemetryEvent {
             TelemetryEvent::HookSymbolShift {
                 reread_tokens_avoided,
             } => {
+                // Keep index freshness shifts strictly separated from LLM prompt-token savings so
+                // `TOTAL avoided LLM tokens` never includes synthetic full-file reread estimates.
                 delta.hook_symbol_shifts = 1;
-                delta.hook_baseline_tokens = reread_tokens_avoided;
+                delta.hook_symbol_shift_tokens = reread_tokens_avoided;
             }
             TelemetryEvent::OutputFold {
                 baseline_tokens,
@@ -507,18 +519,40 @@ pub fn record_event_at(telemetry_ldb: &Path, ymd: &str, ev: TelemetryEvent) {
     record_workspace_event_at(telemetry_ldb, ymd, None, ev);
 }
 
+fn cached_telemetry_db(telemetry_ldb: &Path) -> Option<Arc<LibreDb>> {
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<PathBuf, Arc<LibreDb>>>> = OnceLock::new();
+    let map_mtx = CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let key = telemetry_ldb.to_path_buf();
+    {
+        let guard = map_mtx.lock();
+        if let Some(existing) = guard.get(&key) {
+            if telemetry_ldb.is_file() && existing.sync_from_disk_if_changed().is_ok() {
+                return Some(Arc::clone(existing));
+            }
+        }
+    }
+    let opened = Arc::new(LibreDb::open(telemetry_ldb).ok()?);
+    let mut guard = map_mtx.lock();
+    if guard.len() >= 8 && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, Arc::clone(&opened));
+    Some(opened)
+}
+
 /// Cross-process-atomic telemetry counter increment backed by `LibreDb::transact_key`
-/// (`commit_lock` + OS `IpcWriteGuard` + `sync_from_disk_if_changed`), preventing lost updates
-/// when concurrent CLI/hook/MCP processes write to `telemetry.ldb` simultaneously.
+/// (`commit_lock` + OS `IpcWriteGuard` + `sync_from_disk_if_changed`), reusing a cached
+/// `Arc<LibreDb>` handle and batching `day::` + `ws_day::` writes into a single `fsync`.
 pub fn record_workspace_event_at(
     telemetry_ldb: &Path,
     ymd: &str,
     ws_root: Option<&Path>,
     ev: TelemetryEvent,
 ) {
-    let Ok(db) = LibreDb::open(telemetry_ldb) else {
+    let Some(db) = cached_telemetry_db(telemetry_ldb) else {
         return;
     };
+    let _deferred = db.begin_deferred_sync();
     let delta = ev.to_metrics_delta();
     let day_key = format!("day::{ymd}");
     let _ = db.transact_key(NodeKind::Generic, &day_key, |existing| {
@@ -551,7 +585,7 @@ pub fn record_workspace_event_at(
     }
 
     if let Ok(st) = db.stats() {
-        if st.superseded_nodes >= 128 {
+        if st.superseded_nodes >= 256 {
             let _ = db.maybe_auto_compact();
         }
     }
@@ -1076,7 +1110,7 @@ fn normalize_kv_cache_model_family(raw: &str) -> Option<String> {
         return None;
     }
     let mut lower = trimmed.to_ascii_lowercase();
-    for suffix in ["-minimal", "-fast", "-low", "-medium", "-high", "-xhigh"] {
+    for suffix in ["-minimal", "-fast", "-low", "-medium", "-high", "-xhigh", "-extra"] {
         if let Some(stripped) = lower.strip_suffix(suffix) {
             if !stripped.is_empty() {
                 lower.truncate(stripped.len());
@@ -1229,6 +1263,81 @@ fn parse_skill_section_header(rest: &str) -> Option<(&str, u64, u64)> {
     Some((skill_name, em_tok, full_tok))
 }
 
+/// Extracts raw path/cwd strings referenced by tool calls inside a `PLANNER_RESPONSE` step
+/// `(raw_normalized_path, is_explicit_cwd)` so `--project X` can match `proj_needles` directly
+/// against full tool paths before bucketing non-matching calls into competing workspace roots.
+fn collect_tool_call_paths(step: &Value) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let Some(tcs) = step.get("tool_calls").and_then(Value::as_array) else {
+        return out;
+    };
+    for tc in tcs {
+        let args_val = tc.get("args").or_else(|| tc.get("arguments"));
+        let Some(map) = args_val.and_then(Value::as_object) else {
+            continue;
+        };
+        let inner = map
+            .get("Arguments")
+            .and_then(Value::as_object)
+            .unwrap_or(map);
+        for k in ["cwd", "Path", "TargetFile", "file_path", "path", "target_file", "target"] {
+            if let Some(s) = inner.get(k).and_then(Value::as_str) {
+                let trimmed = s.trim().trim_matches(['"', '\'']);
+                if trimmed.len() >= 4 {
+                    out.push((trimmed.to_owned(), k == "cwd"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_competing_workspace_root(raw: &str, is_explicit_cwd: bool) -> Option<String> {
+    let s = raw
+        .trim_start_matches("file:///")
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if s.len() < 4 || s.contains("/.gemini/") {
+        return None;
+    }
+    if is_explicit_cwd {
+        return Some(s);
+    }
+    for marker in ["/.agents/", "/crates/", "/src/", "/scripts/", "/tests/", "/app/", "/lib/"] {
+        if let Some(pos) = s.find(marker) {
+            let root = s[..pos].trim_end_matches('/');
+            if root.len() >= 4 {
+                return Some(root.to_owned());
+            }
+        }
+    }
+    if s.contains("/appdata/") || s.starts_with("/tmp/") {
+        return None;
+    }
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 3 && parts[0].ends_with(':') {
+        if parts[1] == "users" && parts.len() >= 5 {
+            return Some(format!(
+                "{}/{}/{}/{}/{}",
+                parts[0], parts[1], parts[2], parts[3], parts[4]
+            ));
+        }
+        return Some(format!("{}/{}/{}", parts[0], parts[1], parts[2]));
+    }
+    if s.starts_with('/') && parts.len() >= 3 {
+        if (parts[0] == "home" || parts[0] == "users") && parts.len() >= 4 {
+            return Some(format!(
+                "/{}/{}/{}/{}",
+                parts[0], parts[1], parts[2], parts[3]
+            ));
+        }
+        return Some(format!("/{}/{}/{}", parts[0], parts[1], parts[2]));
+    }
+    None
+}
+
 fn parse_single_transcript(
     t_path: &Path,
     date_window: Option<&DateWindow>,
@@ -1244,6 +1353,8 @@ fn parse_single_transcript(
     let mut raw_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
 
     let mut touches_proj = proj_needles.is_none();
+    let mut target_tool_hits: usize = 0;
+    let mut other_ws_tool_hits: HashMap<String, usize> = HashMap::new();
     let mut local_by_day: BTreeMap<String, SavingsMetrics> = BTreeMap::new();
     let mut local_provider = ProviderReportedUsage::default();
     let mut last_model_family: Option<String> = None;
@@ -1300,6 +1411,20 @@ fn parse_single_transcript(
         let content = val.get("content").and_then(Value::as_str).unwrap_or("");
 
         if step_type == "PLANNER_RESPONSE" {
+            if let Some(needles) = proj_needles {
+                for (raw_p, is_cwd) in collect_tool_call_paths(&val) {
+                    let norm_p = raw_p.replace('\\', "/");
+                    if line_mentions_workspace_bytes(raw_p.as_bytes(), needles)
+                        || line_mentions_workspace_bytes(norm_p.as_bytes(), needles)
+                    {
+                        target_tool_hits += 1;
+                    } else if let Some(other_root) =
+                        normalize_competing_workspace_root(&raw_p, is_cwd)
+                    {
+                        *other_ws_tool_hits.entry(other_root).or_insert(0) += 1;
+                    }
+                }
+            }
             if let Some((prev_ymd, rem)) = pending_skill_slices.take() {
                 if rem > 0 {
                     matched_any_step = true;
@@ -1559,6 +1684,15 @@ fn parse_single_transcript(
     if !touches_proj {
         return (false, bytes_consumed, hit_budget);
     }
+    if proj_needles.is_some() && !other_ws_tool_hits.is_empty() {
+        let max_other = other_ws_tool_hits.values().copied().max().unwrap_or(0);
+        if max_other > 0
+            && target_tool_hits < max_other
+            && (target_tool_hits == 0 || max_other >= target_tool_hits.saturating_mul(2))
+        {
+            return (false, bytes_consumed, hit_budget);
+        }
+    }
 
     for (day, m) in local_by_day {
         by_day.entry(day).or_default().add_assign(&m);
@@ -1660,12 +1794,11 @@ pub fn format_savings_report(rep: &SavingsReport) -> String {
         ),
         (
             format!(
-                "Hooks ({} dedup, {} sym shifts)",
-                m.hook_dedup_skipped_turns, m.hook_symbol_shifts
+                "Hooks ({} dedup)",
+                m.hook_dedup_skipped_turns
             ),
             m.hook_hydrated_turns
-                .saturating_add(m.hook_dedup_skipped_turns)
-                .saturating_add(m.hook_symbol_shifts),
+                .saturating_add(m.hook_dedup_skipped_turns),
             m.hook_baseline_tokens,
             m.hook_emitted_tokens,
         ),
@@ -1695,6 +1828,12 @@ pub fn format_savings_report(rep: &SavingsReport) -> String {
         rep.savings_percent,
         rep.compression_factor
     ));
+    if m.hook_symbol_shifts > 0 {
+        out.push_str(&format!(
+            "Index freshness shifts (in-RAM, excluded from TOTAL): {} file shift(s) (~{} tok tracked live)\n",
+            m.hook_symbol_shifts, m.hook_symbol_shift_tokens
+        ));
+    }
     out.push_str(&format!(
         "Source attribution: ledger={} avoided tok | transcripts={} avoided tok | max-merged={} avoided tok\n",
         rep.ledger_only_metrics.net_tokens_saved(),
@@ -2115,6 +2254,137 @@ mod tests {
         assert_eq!(rep.metrics.skill_slice_calls, 2);
         assert_eq!(rep.metrics.skill_baseline_tokens, 4_600);
         assert_eq!(rep.metrics.skill_emitted_tokens, 500);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v260_honest_symbol_shift_accounting_and_dominant_project_attribution() {
+        // 1. `HookSymbolShift` must never inflate `total_baseline_tokens()` or `net_tokens_saved()`,
+        // while rendering honestly as `Index freshness shifts`.
+        let mut metrics = SavingsMetrics::default();
+        metrics.add_assign(
+            &TelemetryEvent::HookSymbolShift {
+                reread_tokens_avoided: 1_500,
+            }
+            .to_metrics_delta(),
+        );
+        metrics.add_assign(
+            &TelemetryEvent::HookSymbolShift {
+                reread_tokens_avoided: 1_500,
+            }
+            .to_metrics_delta(),
+        );
+        assert_eq!(metrics.hook_symbol_shifts, 2);
+        assert_eq!(metrics.hook_symbol_shift_tokens, 3_000);
+        assert_eq!(
+            metrics.total_baseline_tokens(),
+            0,
+            "HookSymbolShift must not inflate total_baseline_tokens"
+        );
+        assert_eq!(
+            metrics.net_tokens_saved(),
+            0,
+            "HookSymbolShift must not inflate net_tokens_saved"
+        );
+        let rep_only_shift = SavingsReport {
+            scope_label: "test".to_owned(),
+            token_estimation_method: "test".to_owned(),
+            conversations_analyzed: 0,
+            transcripts_scanned: 0,
+            scan_truncated: false,
+            active_days: 1,
+            without_libredb_tokens: 0,
+            with_libredb_tokens: 0,
+            net_tokens_saved: 0,
+            observed_libredb_tokens_approx: 0,
+            estimated_counterfactual_tokens: 0,
+            estimated_tokens_avoided: 0,
+            savings_percent: 0.0,
+            compression_factor: 1.0,
+            metrics: metrics.clone(),
+            ledger_only_metrics: metrics,
+            transcript_only_metrics: SavingsMetrics::default(),
+            provider_reported_usage: ProviderReportedUsage::default(),
+            provider_cache_hit_percent: 0.0,
+            per_day: BTreeMap::new(),
+        };
+        let rendered = format_savings_report(&rep_only_shift);
+        assert!(
+            rendered.contains("Index freshness shifts"),
+            "Formatted savings report must expose index freshness shifts line: {rendered}"
+        );
+
+        // 2. `-extra` effort suffix collapses onto the base model family:
+        assert_eq!(
+            normalize_kv_cache_model_family("gemini-4-carbon-extra").as_deref(),
+            Some("gemini-4-carbon")
+        );
+
+        // 3. Dominant workspace attribution excludes a conversation whose tool calls are overwhelmingly
+        // in `ws_primary`, even when `USER_INPUT` briefly mentions `ws_other`!
+        let tmp = env::temp_dir().join(format!(
+            "libredb_tel_v260_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws_primary = tmp.join("FluentLogi");
+        let ws_other = tmp.join("Windhawk_Mods");
+        std::fs::create_dir_all(&ws_primary).unwrap();
+        std::fs::create_dir_all(&ws_other).unwrap();
+        let primary_slash = ws_primary.to_string_lossy().replace('\\', "/");
+        let other_slash = ws_other.to_string_lossy().replace('\\', "/");
+
+        let brain_dir = tmp.join("brain_dom");
+        let cid_logs = brain_dir
+            .join("cid-dom")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&cid_logs).unwrap();
+        let today = current_utc_date_ymd();
+        std::fs::write(
+            cid_logs.join("transcript.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"created_at":"{today}T10:00:00Z","type":"USER_INPUT","content":"Open workspace: {other} and work in {primary}"}}"#, "\n",
+                    r#"{{"created_at":"{today}T10:01:00Z","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-extra","input_tokens":5000,"cache_read_tokens":20000,"output_tokens":300,"tool_calls":[{{"name":"read_file","args":{{"Path":"{primary}/src/a.rs"}}}},{{"name":"read_file","args":{{"Path":"{primary}/src/b.rs"}}}},{{"name":"edit_file","args":{{"Path":"{primary}/src/a.rs"}}}},{{"name":"edit_file","args":{{"Path":"{primary}/src/b.rs"}}}},{{"name":"read_file","args":{{"Path":"{primary}/src/c.rs"}}}}]}}"#, "\n"
+                ),
+                today = today,
+                other = other_slash,
+                primary = primary_slash
+            ),
+        )
+        .unwrap();
+
+        let tel_ldb = tmp.join("tel_dom.ldb");
+        let rep_other = build_savings_report(&SavingsQueryOptions {
+            today_only: false,
+            days: None,
+            cid_filter: None,
+            project_filter: Some(&ws_other),
+            custom_brain_dir: Some(&brain_dir),
+            custom_telemetry_ldb: Some(&tel_ldb),
+        });
+        assert_eq!(
+            rep_other.provider_reported_usage.planner_steps, 0,
+            "Conversation dominated by FluentLogi tool calls must NOT pollute Windhawk_Mods report"
+        );
+
+        let rep_primary = build_savings_report(&SavingsQueryOptions {
+            today_only: false,
+            days: None,
+            cid_filter: None,
+            project_filter: Some(&ws_primary),
+            custom_brain_dir: Some(&brain_dir),
+            custom_telemetry_ldb: Some(&tel_ldb),
+        });
+        assert_eq!(
+            rep_primary.provider_reported_usage.planner_steps, 1,
+            "Conversation dominated by FluentLogi tool calls MUST attribute to FluentLogi"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

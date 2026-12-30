@@ -27,15 +27,6 @@ impl WorkspaceTrustLockGuard {
         Self::acquire_norm(global_db, &norm)
     }
 
-    pub fn try_acquire_bounded(
-        global_db: &LibreDb,
-        ws_root: &Path,
-        timeout_ms: u64,
-    ) -> Result<Option<Self>, String> {
-        let norm = normalize_workspace_key(ws_root);
-        Self::acquire_norm_with_timeout(global_db, &norm, Some(timeout_ms))
-    }
-
     pub(crate) fn acquire_norm(global_db: &LibreDb, norm: &str) -> Result<Self, String> {
         Self::acquire_norm_with_timeout(global_db, norm, None)?
             .ok_or_else(|| "Timed out acquiring workspace trust lock".to_owned())
@@ -367,6 +358,47 @@ pub(crate) fn is_workspace_path_authorized_synced(gdb: &LibreDb, ws_root: &Path)
         Ok(false) => {}
         Err(_) => return false,
     }
+    // Memoize the set of normalized `workspace:*` / `workspace_id::*` paths in RAM keyed by
+    // `(gdb_path, commit_seq)` so hot-path lookups avoid scanning every Config inode repeatedly.
+    static WS_CACHE: std::sync::OnceLock<
+        parking_lot::Mutex<
+            std::collections::HashMap<String, (u64, std::collections::HashSet<String>)>,
+        >,
+    > = std::sync::OnceLock::new();
+
+    let seq = gdb.commit_seq();
+    if let Some(gp) = gdb.path() {
+        let gp_key = normalize_workspace_key(gp);
+        let cache = WS_CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+        {
+            let guard = cache.lock();
+            if let Some((c_seq, c_set)) = guard.get(&gp_key) {
+                if *c_seq == seq {
+                    return c_set.contains(&norm);
+                }
+            }
+        }
+        let mut set = std::collections::HashSet::new();
+        for (ino, key_opt, _) in gdb.list_inodes(Some(NodeKind::Config), false) {
+            if let Some(k) = key_opt {
+                if k.starts_with("workspace:") || k.starts_with("workspace_id::") {
+                    let Ok(rec) = gdb.get(ino.node_id) else {
+                        return false;
+                    };
+                    let existing_p = PathBuf::from(String::from_utf8_lossy(&rec.payload).trim());
+                    set.insert(normalize_workspace_key(&existing_p));
+                }
+            }
+        }
+        let found = set.contains(&norm);
+        let mut guard = cache.lock();
+        if guard.len() >= 16 && !guard.contains_key(&gp_key) {
+            guard.clear();
+        }
+        guard.insert(gp_key, (seq, set));
+        return found;
+    }
+
     for (ino, key_opt, _) in gdb.list_inodes(Some(NodeKind::Config), false) {
         if let Some(k) = key_opt {
             if k.starts_with("workspace:") || k.starts_with("workspace_id::") {
@@ -387,6 +419,14 @@ pub(crate) fn is_workspace_path_authorized_synced(gdb: &LibreDb, ws_root: &Path)
 /// inside `customizations.ldb`.
 pub(crate) fn is_mcp_untrusted_workspaces_allowed(gdb: &LibreDb) -> bool {
     load_bool_config(Some(gdb), None, "mcp:allow_untrusted_workspaces", false)
+}
+
+/// Returns true if the host explicitly enabled `mcp:allow_external_readonly = true` (enabled on
+/// `--profile personal`, disabled on `--profile neutral`), allowing strictly read-only MCP code
+/// inspection (`skeleton`, `fim`, `grep`) of external dependency/SDK source directories while
+/// still enforcing `check_mcp_read_path_policy` for credentials, `.env`, and control-plane files.
+pub(crate) fn is_mcp_external_readonly_allowed(gdb: &LibreDb) -> bool {
+    load_bool_config(Some(gdb), None, "mcp:allow_external_readonly", false)
 }
 
 /// Returns true if `ws_root` is authorized for `libredb-mcp` workspace operations according to
@@ -696,6 +736,16 @@ pub fn detect_workspace_seal_rollback(
 ///    (`proj_rev < global_rev`) fails closed until restored or explicitly accepted via `libredb trust --accept-rollback`,
 ///    while a mid-commit crash after Phase 1 (`proj_rev == global_rev + 1`) remains seamlessly valid (`N + 1 >= N`).
 pub fn is_workspace_memory_trusted(global_db: Option<&LibreDb>, ws_root: &Path) -> bool {
+    is_workspace_memory_trusted_with_db(global_db, ws_root, None)
+}
+
+/// Same cryptographic trust check as `is_workspace_memory_trusted`, reusing an already-open
+/// `existing_pdb` handle when available so hot-path callers avoid reopening `memory.ldb` from disk.
+pub(crate) fn is_workspace_memory_trusted_with_db(
+    global_db: Option<&LibreDb>,
+    ws_root: &Path,
+    existing_pdb: Option<&LibreDb>,
+) -> bool {
     if is_private_brain_workspace(ws_root) {
         return true;
     }
@@ -754,10 +804,23 @@ pub fn is_workspace_memory_trusted(global_db: Option<&LibreDb>, ws_root: &Path) 
         return false;
     }
 
-    let Ok(pdb) = LibreDb::open(&ldb_path) else {
-        return false;
+    let owned_pdb: Option<LibreDb>;
+    let pdb: &LibreDb = match existing_pdb {
+        Some(existing) => {
+            if existing.sync_from_disk_if_changed().is_err() {
+                return false;
+            }
+            existing
+        }
+        None => {
+            let Ok(opened) = LibreDb::open(&ldb_path) else {
+                return false;
+            };
+            owned_pdb = Some(opened);
+            owned_pdb.as_ref().unwrap()
+        }
     };
-    let Ok((content_digest, capsule_count)) = compute_cognitive_content_digest(&pdb) else {
+    let Ok((content_digest, capsule_count)) = compute_cognitive_content_digest(pdb) else {
         return false;
     };
     if nonempty_ratcheted && capsule_count == 0 {
@@ -789,7 +852,10 @@ pub fn is_workspace_memory_trusted(global_db: Option<&LibreDb>, ws_root: &Path) 
                 && global_rev == 0
                 && pdb.get_by_key(NodeKind::Config, BACKUP_MANIFEST_KEY).is_ok()
             {
-                let arc_pdb = std::sync::Arc::new(pdb);
+                let Ok(reopened) = LibreDb::open(&ldb_path) else {
+                    return false;
+                };
+                let arc_pdb = std::sync::Arc::new(reopened);
                 return super::backup::adopt_portable_backup_in_place_locked(
                     gdb, &arc_pdb, ws_root,
                 )

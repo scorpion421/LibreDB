@@ -165,8 +165,12 @@ pub struct AtomicBatchSpec {
     pub decisions: Vec<(String, String)>,
     /// `(task_key, title, status, priority)` task upserts.
     pub tasks: Vec<(String, String, String, String)>,
-    /// Optional milestone snapshot summary.
+    /// Optional milestone snapshot summary (stored under canonical `latest_snapshot`, rolling cap 5).
     pub snapshot: Option<String>,
+    /// Optional fact keys to explicitly deprecate in the same atomic transaction.
+    pub deprecate_facts: Vec<String>,
+    /// Optional task keys to close (deprecate) in the same atomic transaction.
+    pub close_tasks: Vec<String>,
 }
 
 /// Summary returned after committing an `AtomicBatchSpec`.
@@ -175,13 +179,237 @@ pub struct AtomicBatchReport {
     pub nodes_committed: usize,
     pub assigned_node_ids: Vec<u64>,
     pub governance_edges_wired: usize,
+    #[serde(default)]
+    pub deprecated_count: usize,
 }
 
-/// Commits multiple facts, decisions, tasks, and snapshots in ONE atomic `fsync` transaction
-/// and automatically wires `Governs` synapses from new decisions/tasks to matching code symbols!
+/// Report returned by `consolidate_workspace_memory`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConsolidateReport {
+    pub version_facts_merged: usize,
+    pub repo_path_facts_merged: usize,
+    pub snapshots_pruned: usize,
+    pub typo_pitfalls_pruned: usize,
+    pub orphaned_working_set_pruned: usize,
+}
+
+const MAX_ACTIVE_SNAPSHOTS: usize = 5;
+const LATEST_SNAPSHOT_KEY: &str = "latest_snapshot";
+const VERSION_FACT_ALIAS_KEYS: &[&str] = &[
+    "active_version",
+    "release_version",
+    "current_version",
+    "project_version",
+    "app_version",
+    "crate_version",
+    "package_version",
+    "latest_version",
+    "latest_release_version",
+    "latest_released_version",
+    "latest_verified_version",
+    "staged_release_version",
+];
+
+fn is_version_alias_fact_key(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    VERSION_FACT_ALIAS_KEYS.contains(&low.as_str())
+        || (low.starts_with("latest_") && low.ends_with("_release"))
+        || (low.starts_with("latest_release_") && low.len() <= 32)
+}
+
+fn is_repo_path_alias_fact_key(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    low == "repo_path" || low.ends_with("_repo_path")
+}
+
+fn is_generic_governs_stopword(tok_low: &str) -> bool {
+    matches!(
+        tok_low,
+        "open"
+            | "read"
+            | "save"
+            | "load"
+            | "init"
+            | "main"
+            | "test"
+            | "path"
+            | "mode"
+            | "view"
+            | "file"
+            | "data"
+            | "name"
+            | "node"
+            | "list"
+            | "sync"
+            | "lock"
+            | "plan"
+            | "size"
+            | "kind"
+            | "type"
+            | "time"
+            | "step"
+            | "stop"
+            | "done"
+            | "from"
+            | "into"
+            | "default"
+            | "build"
+            | "check"
+            | "write"
+            | "parse"
+            | "state"
+            | "entry"
+            | "value"
+            | "error"
+            | "index"
+            | "query"
+            | "match"
+            | "reset"
+            | "clear"
+            | "count"
+            | "start"
+            | "close"
+            | "flush"
+            | "merge"
+            | "split"
+            | "clone"
+            | "strip"
+            | "clean"
+            | "fetch"
+            | "store"
+            | "print"
+            | "debug"
+            | "apply"
+            | "valid"
+            | "empty"
+            | "total"
+            | "limit"
+            | "cache"
+            | "scope"
+            | "guard"
+            | "batch"
+            | "token"
+            | "files"
+            | "lines"
+            | "items"
+            | "bytes"
+            | "flags"
+            | "rules"
+            | "facts"
+            | "tasks"
+            | "stats"
+            | "score"
+            | "edges"
+            | "roots"
+            | "hooks"
+            | "local"
+            | "global"
+            | "false"
+            | "true"
+            | "none"
+            | "some"
+            | "self"
+    )
+}
+
+/// Extracts candidate identifier mentions with strict word boundaries in `O(text.len())`.
+fn extract_governs_identifier_candidates(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            let low = ident.to_ascii_lowercase();
+            if is_generic_governs_stopword(&low) {
+                continue;
+            }
+            let prev_is_backtick_or_colon = (start >= 1 && bytes[start - 1] == b'`')
+                || (start >= 2 && bytes[start - 1] == b':' && bytes[start - 2] == b':');
+            let next_is_backtick = i < bytes.len() && bytes[i] == b'`';
+            let has_underscore = ident.contains('_');
+            let has_camel = ident.as_bytes().iter().skip(1).any(|c| c.is_ascii_uppercase())
+                && ident.as_bytes().iter().any(|c| c.is_ascii_lowercase());
+            let eligible = low.len() >= 6
+                || (low.len() >= 4
+                    && (has_underscore
+                        || has_camel
+                        || (prev_is_backtick_or_colon && next_is_backtick)
+                        || (start >= 2 && bytes[start - 1] == b':' && bytes[start - 2] == b':')));
+            if eligible && seen.insert(low.clone()) {
+                out.push(low);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn prune_excess_active_snapshots(db: &LibreDb, max_active: usize) -> usize {
+    let mut active: Vec<(u64, Option<String>)> = db
+        .list_inodes(Some(NodeKind::Snapshot), false)
+        .into_iter()
+        .map(|(ino, key_opt, _)| (ino.node_id, key_opt))
+        .collect();
+    if active.len() <= max_active {
+        return 0;
+    }
+    // Keep `latest_snapshot` first, then newest by `node_id` descending.
+    active.sort_by(|a, b| {
+        let a_latest = a.1.as_deref() == Some(LATEST_SNAPSHOT_KEY);
+        let b_latest = b.1.as_deref() == Some(LATEST_SNAPSHOT_KEY);
+        b_latest.cmp(&a_latest).then_with(|| b.0.cmp(&a.0))
+    });
+    let to_prune: Vec<u64> = active.into_iter().skip(max_active).map(|(nid, _)| nid).collect();
+    if to_prune.is_empty() {
+        0
+    } else {
+        db.deprecate_nodes(&to_prune).unwrap_or(0)
+    }
+}
+
+/// Commits multiple facts, decisions, tasks, snapshots, and explicit deprecations in ONE atomic
+/// `fsync` transaction and automatically wires word-boundary `Governs` synapses to code symbols.
 pub fn execute_atomic_batch(db: &LibreDb, spec: &AtomicBatchSpec) -> Result<AtomicBatchReport> {
+    let _deferred = db.begin_deferred_sync();
     let mut prepared: Vec<PreparedWrite> = Vec::new();
     let mut decision_indices: Vec<(usize, String)> = Vec::new();
+    let mut auto_deprecate_fact_keys: Vec<String> = Vec::new();
+
+    // Detect singleton alias collisions (`active_version` / `repo_path`) so stale competing keys
+    // are superseded automatically when a newer value in the same alias group is committed.
+    let writing_version_alias = spec.facts.iter().any(|(k, _)| is_version_alias_fact_key(k));
+    let writing_repo_path_alias = spec
+        .facts
+        .iter()
+        .any(|(k, _)| is_repo_path_alias_fact_key(k));
+    if writing_version_alias || writing_repo_path_alias {
+        let incoming_low: std::collections::HashSet<String> = spec
+            .facts
+            .iter()
+            .map(|(k, _)| k.trim().to_ascii_lowercase())
+            .collect();
+        for (_, key_opt, _) in db.list_inodes(Some(NodeKind::Fact), false) {
+            let Some(existing_k) = key_opt else { continue };
+            let low = existing_k.trim().to_ascii_lowercase();
+            if incoming_low.contains(&low) {
+                continue;
+            }
+            if (writing_version_alias && is_version_alias_fact_key(&existing_k))
+                || (writing_repo_path_alias && is_repo_path_alias_fact_key(&existing_k))
+            {
+                auto_deprecate_fact_keys.push(existing_k);
+            }
+        }
+    }
 
     for (k, v) in &spec.facts {
         let idx = prepared.len();
@@ -220,12 +448,51 @@ pub fn execute_atomic_batch(db: &LibreDb, spec: &AtomicBatchSpec) -> Result<Atom
     }
 
     if let Some(ref snap_txt) = spec.snapshot {
+        // Archive previous canonical `latest_snapshot` under a rolling history key before replacing it.
+        if let Ok(prev) = db.get_by_key(NodeKind::Snapshot, LATEST_SNAPSHOT_KEY) {
+            if prev.payload != snap_txt.as_bytes() {
+                let archive_key = format!("snapshot::prev::{}", prev.node_id);
+                let _ = db.put(
+                    WriteRequest::new(NodeKind::Snapshot, prev.payload)
+                        .with_key(archive_key)
+                        .with_importance(150),
+                );
+            }
+        }
         let idx = prepared.len();
         prepared.push(db.prepare(
             WriteRequest::new(NodeKind::Snapshot, snap_txt.as_bytes().to_vec())
+                .with_key(LATEST_SNAPSHOT_KEY)
                 .with_importance(175),
             idx,
         )?);
+    }
+
+    let mut deprecated_count = 0usize;
+    for fk in &spec.deprecate_facts {
+        let clean = fk.trim();
+        if !clean.is_empty() && db.deprecate_key(NodeKind::Fact, clean).unwrap_or(false) {
+            deprecated_count += 1;
+        }
+    }
+    for fk in &auto_deprecate_fact_keys {
+        if db.deprecate_key(NodeKind::Fact, fk).unwrap_or(false) {
+            deprecated_count += 1;
+        }
+    }
+    for tk in &spec.close_tasks {
+        let clean = tk.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = if clean.starts_with("task::") {
+            clean.to_owned()
+        } else {
+            format!("task::{clean}")
+        };
+        if db.deprecate_key(NodeKind::Task, &key).unwrap_or(false) {
+            deprecated_count += 1;
+        }
     }
 
     if prepared.is_empty() {
@@ -233,24 +500,42 @@ pub fn execute_atomic_batch(db: &LibreDb, spec: &AtomicBatchSpec) -> Result<Atom
             nodes_committed: 0,
             assigned_node_ids: Vec::new(),
             governance_edges_wired: 0,
+            deprecated_count,
         });
     }
 
     let ids = db.commit_batch(&prepared)?;
 
-    // Auto-wire `Decision/Task --[Governs]--> Symbol` against existing workspace symbols!
+    if spec.snapshot.is_some() {
+        deprecated_count += prune_excess_active_snapshots(db, MAX_ACTIVE_SNAPSHOTS);
+    }
+
+    // Auto-wire `Decision/Task --[Governs]--> Symbol` using O(text_len) word-boundary lookup.
     let sym_inodes = db.list_inodes(Some(NodeKind::Symbol), false);
     let mut edges = Vec::new();
     if !sym_inodes.is_empty() && !decision_indices.is_empty() {
+        let mut sym_by_short: std::collections::HashMap<String, Vec<u64>> =
+            std::collections::HashMap::with_capacity(sym_inodes.len());
+        for (s_ino, s_key_opt, _) in &sym_inodes {
+            if let Some(ref sk) = s_key_opt {
+                if let Some((_, raw_short)) = sk.rsplit_once("::") {
+                    let short_name = raw_short.split('@').next().unwrap_or(raw_short);
+                    let short_low = short_name.to_ascii_lowercase();
+                    if short_low.len() >= 4 && !is_generic_governs_stopword(&short_low) {
+                        sym_by_short.entry(short_low).or_default().push(s_ino.node_id);
+                    }
+                }
+            }
+        }
         for (b_idx, text) in &decision_indices {
             let gov_id = ids[*b_idx];
-            let text_low = text.to_lowercase();
-            for (s_ino, s_key_opt, _) in &sym_inodes {
-                if let Some(ref sk) = s_key_opt {
-                    if let Some((_, short_name)) = sk.rsplit_once("::") {
-                        if short_name.len() >= 4 && text_low.contains(&short_name.to_lowercase()) {
-                            edges.push((gov_id, EdgeKind::Governs, s_ino.node_id, 240));
-                            edges.push((s_ino.node_id, EdgeKind::CausedBy, gov_id, 230));
+            let mut linked_syms = std::collections::HashSet::new();
+            for cand_tok in extract_governs_identifier_candidates(text) {
+                if let Some(target_ids) = sym_by_short.get(&cand_tok) {
+                    for &sym_id in target_ids {
+                        if linked_syms.insert(sym_id) {
+                            edges.push((gov_id, EdgeKind::Governs, sym_id, 240));
+                            edges.push((sym_id, EdgeKind::CausedBy, gov_id, 230));
                         }
                     }
                 }
@@ -269,7 +554,150 @@ pub fn execute_atomic_batch(db: &LibreDb, spec: &AtomicBatchSpec) -> Result<Atom
         nodes_committed: ids.len(),
         assigned_node_ids: ids,
         governance_edges_wired: gov_cnt,
+        deprecated_count,
     })
+}
+
+/// Consolidates workspace cognitive memory hygiene in one pass:
+/// 1. Merges competing version / repo_path alias facts into canonical `active_version` / `repo_path`.
+/// 2. Promotes the newest snapshot to canonical `latest_snapshot` and caps active snapshots to 5.
+/// 3. Prunes one-off auto-harvested compiler-typo pitfalls from `sys::error_pitfall_book`.
+/// 4. Prunes orphaned `WorkingSet` entries pointing to deleted files or stale session deltas.
+pub fn consolidate_workspace_memory(
+    db: &LibreDb,
+    ws_root: Option<&Path>,
+) -> Result<ConsolidateReport> {
+    let _deferred = db.begin_deferred_sync();
+    let mut rep = ConsolidateReport::default();
+
+    // 1. Consolidate version and repo_path fact alias groups.
+    let fact_inodes = db.list_inodes(Some(NodeKind::Fact), false);
+    let mut version_group: Vec<(u64, u64, String)> = Vec::new();
+    let mut repo_group: Vec<(u64, u64, String)> = Vec::new();
+    for (ino, key_opt, _) in fact_inodes {
+        let Some(k) = key_opt else { continue };
+        if is_version_alias_fact_key(&k) {
+            version_group.push((ino.updated_ns, ino.node_id, k));
+        } else if is_repo_path_alias_fact_key(&k) {
+            repo_group.push((ino.updated_ns, ino.node_id, k));
+        }
+    }
+    if version_group.len() > 1
+        || (version_group.len() == 1 && version_group[0].2 != "active_version")
+    {
+        version_group.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        if let Some((_, best_id, best_k)) = version_group.first().cloned() {
+            if let Ok(rec) = db.get(best_id) {
+                let raw = String::from_utf8_lossy(&rec.payload);
+                let val = raw
+                    .split_once('=')
+                    .map(|(_, v)| v.trim().to_owned())
+                    .unwrap_or_else(|| raw.trim().to_owned());
+                if best_k != "active_version" {
+                    let body = format!("active_version = {val}");
+                    db.put(
+                        WriteRequest::new(NodeKind::Fact, body.into_bytes())
+                            .with_key("active_version")
+                            .with_importance(200),
+                    )?;
+                }
+            }
+            for (_, _, k) in version_group {
+                if k != "active_version" && db.deprecate_key(NodeKind::Fact, &k).unwrap_or(false) {
+                    rep.version_facts_merged += 1;
+                }
+            }
+        }
+    }
+    if repo_group.len() > 1 || (repo_group.len() == 1 && repo_group[0].2 != "repo_path") {
+        repo_group.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        if let Some((_, best_id, best_k)) = repo_group.first().cloned() {
+            if let Ok(rec) = db.get(best_id) {
+                let raw = String::from_utf8_lossy(&rec.payload);
+                let val = raw
+                    .split_once('=')
+                    .map(|(_, v)| v.trim().to_owned())
+                    .unwrap_or_else(|| raw.trim().to_owned());
+                if best_k != "repo_path" {
+                    let body = format!("repo_path = {val}");
+                    db.put(
+                        WriteRequest::new(NodeKind::Fact, body.into_bytes())
+                            .with_key("repo_path")
+                            .with_importance(200),
+                    )?;
+                }
+            }
+            for (_, _, k) in repo_group {
+                if k != "repo_path" && db.deprecate_key(NodeKind::Fact, &k).unwrap_or(false) {
+                    rep.repo_path_facts_merged += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Promote newest active snapshot to `latest_snapshot` if missing, then cap active to 5.
+    let mut snap_inodes: Vec<(u64, Option<String>)> = db
+        .list_inodes(Some(NodeKind::Snapshot), false)
+        .into_iter()
+        .map(|(ino, key_opt, _)| (ino.node_id, key_opt))
+        .collect();
+    if !snap_inodes.is_empty() {
+        let has_latest = snap_inodes
+            .iter()
+            .any(|(_, k)| k.as_deref() == Some(LATEST_SNAPSHOT_KEY));
+        if !has_latest {
+            snap_inodes.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some(&(newest_id, _)) = snap_inodes.first() {
+                if let Ok(rec) = db.get(newest_id) {
+                    db.put(
+                        WriteRequest::new(NodeKind::Snapshot, rec.payload)
+                            .with_key(LATEST_SNAPSHOT_KEY)
+                            .with_importance(175),
+                    )?;
+                    let _ = db.deprecate_nodes(&[newest_id]);
+                }
+            }
+        }
+        rep.snapshots_pruned = prune_excess_active_snapshots(db, MAX_ACTIVE_SNAPSHOTS);
+    }
+
+    // 3. Prune one-off auto-harvested compiler-typo pitfalls.
+    rep.typo_pitfalls_pruned = crate::learning::prune_one_off_typo_pitfalls(db).unwrap_or(0);
+
+    // 4. Prune orphaned WorkingSet entries for deleted files and expired session_delta entries.
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let session_ttl_ns: u64 = 7 * 24 * 3600 * 1_000_000_000;
+    let mut ws_prune_ids: Vec<u64> = Vec::new();
+    for (ino, key_opt, _) in db.list_inodes(Some(NodeKind::WorkingSet), false) {
+        let Some(k) = key_opt else { continue };
+        let should_prune = if k.starts_with("session_delta::")
+            || k.starts_with(crate::workspace::TENTATIVE_EDIT_PREFIX)
+        {
+            now_ns.saturating_sub(ino.updated_ns) > session_ttl_ns
+        } else if let Some(root) = ws_root {
+            if let Some(rel) = k
+                .strip_prefix(crate::skeleton::SKELETON_KEY_PREFIX)
+                .or_else(|| k.strip_prefix("edit_count::"))
+            {
+                !rel.is_empty() && !rel.contains(':') && !root.join(rel).exists()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_prune {
+            ws_prune_ids.push(ino.node_id);
+        }
+    }
+    if !ws_prune_ids.is_empty() {
+        rep.orphaned_working_set_pruned = db.deprecate_nodes(&ws_prune_ids).unwrap_or(0);
+    }
+
+    Ok(rep)
 }
 
 /// Creates a compact, deterministic subagent handoff capsule (`Delegates -> Task`) containing only

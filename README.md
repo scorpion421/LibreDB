@@ -1,7 +1,7 @@
 # LibreDB
 
-[![Version](https://img.shields.io/badge/version-2.5.5-blue.svg)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-passing%20(195%20tests%20%2B%2012%20audits%20%2B%2015%20learning%20checks%20%2B%2010k%20crash%20sims)-brightgreen.svg)](crates/libredb-cli/tests/)
+[![Version](https://img.shields.io/badge/version-2.6.0-blue.svg)](CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/tests-passing%20(200%20tests%20%2B%2012%20audits%20%2B%2015%20learning%20checks%20%2B%2010k%20crash%20sims)-brightgreen.svg)](crates/libredb-cli/tests/)
 [![Tech Stack](https://img.shields.io/badge/pure%20rust-1.89%2B%20%7C%20zero%20C%20%7C%20MCP-orange.svg)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-purple.svg)](LICENSE)
 
@@ -17,7 +17,7 @@
 
 ## Executive summary and impact
 
-| Dimension | Legacy Python + `SQLite` (`SkillsDB`) | `LibreDB v2.5.5` (100% Pure `Rust` + `MCP` + `PyO3`) |
+| Dimension | Legacy Python + `SQLite` (`SkillsDB`) | `LibreDB v2.6.0` (100% Pure `Rust` + `MCP` + `PyO3`) |
 | :--- | :--- | :--- |
 | **Hook response latency** | `350-500 ms` Python startup + `SQLite` WAL per edit or turn | **`< 0.5 ms` via the in-memory `MCP` `IPC` coordinator (`< 2 ms` direct fallback), loading matching rules and project memory without disk polling** |
 | **Multi-turn recall & I/O** | Repeated subprocess spawns and full-file re-reads | **RAM-cached session delta and `O(1)` incremental tail-sync (`2` reads total on external updates), keeping turn 2+ recall instant even over network shares** |
@@ -60,7 +60,7 @@ pwsh -ExecutionPolicy Bypass -File .\scripts\deploy_plugin.ps1 -Profile Personal
 | `libredb fold` / `libredb run -- <cmd>` | Deterministically folds verbose `Cargo`, `.NET`, `pytest`, `Node`, and generic build/test logs into concise pass summaries or full error diagnostics while enforcing command guardrails and exact exit codes |
 | `libredb slice-skill` / `get-skill` / `sync-skill` | Syncs external `SKILL.md` guides and retrieves relevant sections on demand instead of loading full manuals |
 | `libredb learning [--verify]` / `savings` / `bench` | Inspects learned search bridges and error pitfalls, runs `L1..L15` learning verification, measures transcript token savings and provider KV-cache hit rates, and runs built-in benchmarks |
-| `libredb_memorize` / `learn-reflex`, `learn-error` | Saves project facts, architectural decisions, tasks, snapshots, and verified bug-fix rules atomically |
+| `libredb_memorize` / `consolidate` / `learn-reflex`, `learn-error` | Saves project facts, architectural decisions, tasks, rolling snapshots, deprecations, and verified bug-fix rules atomically, and consolidates stale memory entries with automatic seal preservation |
 | `libredb mcp-serve` / `guardrail check` | Starts the workspace-scoped MCP server with in-memory hook IPC coordinator or checks staged commits against formatting, style, and security rules |
 | `libredb trust` / `libredb config` / `status` | Seals and verifies workspace memory databases (`HMAC-SHA256`), manages global or per-project settings, and inspects database statistics |
 | `libredb backup` / `restore` / `migrate` / `read` | Exports portable unencrypted backups (`--instance`, `--all`, `--cid`), restores with local re-encryption and automatic project-start adoption, migrates standalone chats or moved folders, and inspects `.ldb` files read-only |
@@ -73,7 +73,7 @@ pwsh -ExecutionPolicy Bypass -File .\scripts\deploy_plugin.ps1 -Profile Personal
 LibreDB/
 |-- Cargo.toml                                     # Pure-Rust workspace (4 default CLI/MCP crates + optional PyO3 crate)
 |-- Makefile                                       # Zero-dependency Linux/POSIX source build & installer
-|-- VERSION                                        # Semantic Version (2.5.5)
+|-- VERSION                                        # Semantic Version (2.6.0)
 |-- CHANGELOG.md                                   # Keep a Changelog 1.1.0 release history
 |-- LICENSE                                        # Commons Clause v1.0 + full verbatim Apache License 2.0 text
 |-- README.md                                      # 9-block standardized documentation

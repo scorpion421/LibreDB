@@ -829,7 +829,7 @@ description: >-
 1. **`libredb_pulse`** (`query`, `cwd`, `cid`, `budget`, `error`):
    - Retrieves relevant rules, micro-skills, decisions, facts, tasks, snapshots, and symbols across global + workspace layers within `budget` tokens.
    - Always pass `cid` (Conversation ID) and `cwd` so RAM-first `Zero-Repeat Delta` suppresses already-delivered items (`0` disk I/O reads on Turn 2+) and automatically re-hydrates after `/compact`.
-2. **`libredb_code`** (`action`: `"index"` | `"skeleton"` | `"locate"` | `"impact"` | `"fim"` | `"grep"` | `"diff"` | `"savings"` | `"backup"` | `"restore"` | `"migrate"` | `"read"`, `target`, `destination`, `source`, `move_to`, `summary`, `instance`, `all`, `from_path`, `include_artifacts`, `query`, `show_secrets`, `files`, `symbols`, `slices`, `cwd`, `subpath`, `cid`, `force`, `symbol`, `line`, `pad`, `ignore_case`, `fixed_strings`, `word_boundary`, `context`, `max_matches`, `extensions`, `staged`, `git_ref`, `max_lines`, `format`, `days`):
+2. **`libredb_code`** (`action`: `"index"` | `"skeleton"` | `"locate"` | `"impact"` | `"fim"` | `"grep"` | `"diff"` | `"savings"` | `"backup"` | `"restore"` | `"migrate"` | `"read"`, `target`, `destination`, `source`, `move_to`, `summary`, `from_path`, `include_artifacts`, `query`, `files`, `symbols`, `slices`, `cwd`, `subpath`, `cid`, `force`, `symbol`, `line`, `pad`, `ignore_case`, `fixed_strings`, `word_boundary`, `context`, `max_matches`, `extensions`, `staged`, `git_ref`, `max_lines`, `format`, `days`):
    - Quick calls: `{"action":"locate","symbols":["fn_a"]}`, `{"action":"fim","symbol":"fn_a"}`, `{"action":"diff","staged":true}` (executors with shell access can also run flat CLI one-liners `libredb fim --symbol <name>`, `libredb diff --staged`, `libredb run -- <cmd>`).
    - `"index"`: Incrementally scans non-binary source files in `target` (`< 3 ms` warm stat+hash fast path), wiring `Calls` (including Dalvik/Smali descriptors & `1..2`-char R8 methods) and `Decision -> Governs -> Symbol` synapses.
    - `"skeleton"`: Returns a `92-99%` compressed `[Lstart-Lend]` contract map of a single `target` file or multi-file batch (`files: [...]`) across 25+ languages and `< 5 us` topology-inferred extensionless files with session-aware `[Zero-Repeat Skeleton]` deduplication (`cid`).
@@ -840,8 +840,9 @@ description: >-
    - `"diff"`: Symbol-annotated compact Git diff (`staged`, `git_ref`, `subpath`/`files`, `context`, `max_lines`) that redacts sensitive files and omits lockfile bodies.
    - `"savings"`: Returns an authorized workspace 3-tier token-consumption, KV-cache hit-rate (including orchestrator `model_switches`), and savings report (`days=0` for today, `days <= 3660`).
    - `"backup"` / `"restore"` / `"migrate"` / `"read"`: Portable unencrypted export with `sys::backup_manifest` (`destination`, `instance`, `all`), integrity-verified local re-encryption and sealing (`source`, `instance`, `all`), standalone chat or moved-folder migration (`move_to`, `summary`, `source`, `cid`, `from_path`, `include_artifacts`), and own-risk read-only inspection (`target`, `query`, `show_secrets`).
-3. **`libredb_memorize`** (`cwd`, `cid`, `facts`, `decisions`, `tasks`, `snapshot`, `learn_assoc`, `learn_reflex`, `learn_error`):
-   - Atomically commits verified workspace/chat facts, architectural decisions (auto-linked to symbols), tasks, milestone snapshots, language-agnostic Hebbian concept bridges, situational pitfall reflexes, or error-recovery directives. Call only after implementation and verification succeed (never speculatively during planning). On `--profile personal`, clean new project folders (without a foreign unsealed `.agents/memory.ldb`) work automatically without running `libredb trust` and auto-seal on first `libredb_memorize`; never store a new project's capsules inside an unrelated neighbor workspace's `.ldb`.
+3. **`libredb_memorize`** (`cwd`, `cid`, `facts`, `decisions`, `tasks`, `snapshot`, `deprecate_facts`, `close_tasks`, `learn_assoc`, `learn_reflex`, `learn_error`):
+   - Quick call: `{"facts":{"active_version":"1.0.0"},"decisions":{"key":"rationale"},"tasks":[{"key":"t1","title":"...","status":"done"}],"snapshot":"...","deprecate_facts":[],"close_tasks":[],"cwd":"...","cid":"..."}`.
+   - Atomically commits verified workspace/chat facts, architectural decisions (auto-linked to symbols), tasks, rolling milestone snapshots (cap 5), explicit deprecations, language-agnostic Hebbian concept bridges, situational pitfall reflexes, or error-recovery directives. Call only after implementation and verification succeed (never speculatively during planning). On `--profile personal`, clean new project folders (without a foreign unsealed `.agents/memory.ldb`) work automatically without running `libredb trust` and auto-seal on first `libredb_memorize`; never store a new project's capsules inside an unrelated neighbor workspace's `.ldb`.
 
 ## CLI commands (`libredb`)
 
@@ -882,7 +883,7 @@ description: >-
 - **Mandatory backup prompt & warning:** When the user invokes `/libredb backup` without specifying a destination folder, ALWAYS warn them clearly that exported `.ldb` files contain unencrypted `portable_plain:` secrets and ask where to store the backup before executing it.
 - **Auto-adopt on new project start:** Dropping a backed-up project `memory.ldb` into a brand-new project's `.agents/memory.ldb` automatically verifies `sys::backup_manifest`, re-encrypts any secrets locally, deletes the manifest, and seals it with `hmac-sha256:v4` on first open.
 - **Fail-closed raw copies:** Copying raw `.ldb` files without `/libredb backup` fails closed on host/path mismatch; use `/libredb read <path_or_dir>` for strictly read-only own-risk inspection without sealing or trust changes.
-- **Compaction & GC:** `libredb compact <db.ldb> [--prune]`
+- **Compaction, consolidation & GC:** `libredb consolidate [<dir_or_db.ldb>]`, `libredb compact <db.ldb> [--prune]`
 - **Rules, skills & reflexes:**
   - `libredb sync-skill <SKILL.md> [--name <skill_name>]`
   - `libredb list-rules`, `libredb list-skills`, `libredb list-reflexes`
@@ -915,14 +916,14 @@ fn personal_agents_md_text() -> String {
         "4. **Admin elevation and SOC audit standard (`C:\\IT_ADMIN_LOGS\\<USERNAME>\\<TASK>\\<TARGET>\\<Date>\\<hh_mm_ss>\\`)**:\n",
         "   - Elevate directly, via DPAPI (`~/.gemini/config/credentials/*.credential.xml`), or `Start-Process -Verb RunAs`. Never stage in `C:\\Windows\\Temp`, use `cmd.exe /c` wrappers, create remote services (`sc.exe \\\\`), or hardcode identities. After approval, log `[1/4 PRE-CHECK]`, `[2/4..3/4 ACTION]`, `[4/4 POST-CHECK]`, `[CLEANUP]` to `AuditLog_<Target>_<Date>_<hh_mm_ss>.log`.\n\n",
         "5. **Turn-economy, diagnostics, and built-in benchmarks**:\n",
-        "   - **Anti-salami-slicing**: Read files `<= 800 lines` in one `read_file` call; for `> 800 lines` use `libredb_code` (`skeleton`, `locate`, `fim` including file-less `symbol`, `impact`, `grep`, `diff` with batched `files`/`symbols`/`slices`) and batch parallel reads.\n",
+        "   - **Anti-salami-slicing**: Read files `<= 800 lines` in one `read_file` call; for `> 800 lines` (or repeated reads of files `> 400 lines`) use `libredb_code` (`skeleton`, `locate`, `fim` including file-less `symbol`, `impact`, `grep`, `diff` with batched `files`/`symbols`/`slices`) and batch parallel reads.\n",
         "   - **Subagent firewall**: Run 1-3 file edits and WMI/CIM commands in main context; delegate `>= 4` searches or `> 5` files to `research` (`Model=\"flash\"`).\n",
         "   - **Batching & verification**: Fix entire bug classes before rebuilding, fold verbose test/build logs via `libredb run -- <cmd>` or `libredb fold`, chain `build && test && verify`, commit memory via `libredb_memorize`, check `libredb guardrail check --path \"<dir>\" --staged --strict`, inspect savings/benchmarks natively via `libredb savings` and `libredb bench` (zero ad-hoc scripts), and use `WaitMsBeforeAsync=10000` without polling. Note any internal tool workarounds briefly at the end.\n\n",
         "6. **Autonomous project memory & Git/Gitea sync (pure Pull)**:\n",
-        "   - Recall via `libredb_pulse` (`query`, `cwd`, `cid`, `budget`) and `libredb get-skill <name> [--section \"<Section>\"]` / `libredb slice-skill \"<query>\"` on pure-Rust `.agents/memory.ldb`; persist via `libredb_memorize` only after implementation and verification succeed (never speculatively during planning). Clean new folders (without a foreign `.agents/memory.ldb`) work automatically with zero `libredb trust` needed; never write a new project's memory into another workspace's `.ldb`.\n",
-        "   - Use `libredb git-init`, `git-sync`, `git-release`, and `gitea-status`. Never hijack non-Gitea `origin` remotes or leak Gitea auth headers; ask before `--allow-unversioned` (\"Soll ich das wirklich ohne Versionierung hochladen?\") and pause on `[GITEA REPOSITORY COLLISION]`. Link URLs as `[Label](url)`.\n\n",
+        "   - Recall via `libredb_pulse` (`query`, `cwd`, `cid`, `budget`) and `libredb get-skill <name> [--section \"<Section>\"]` / `libredb slice-skill \"<query>\"` on pure-Rust `.agents/memory.ldb`; persist via `libredb_memorize` (`{\"facts\":{...},\"decisions\":{...},\"tasks\":[{\"key\":\"...\",\"title\":\"...\",\"status\":\"done\"}],\"snapshot\":\"...\",\"deprecate_facts\":[],\"close_tasks\":[],\"cwd\":\"...\",\"cid\":\"...\"}`) only after implementation and verification succeed (never speculatively during planning). Clean new folders (without a foreign `.agents/memory.ldb`) work automatically with zero `libredb trust` needed; never write a new project's memory into another workspace's `.ldb`.\n",
+        "   - Use `libredb git-init`, `git-sync`, `git-release`, `consolidate`, and `gitea-status`. Never hijack non-Gitea `origin` remotes or leak Gitea auth headers; ask before `--allow-unversioned` (\"Soll ich das wirklich ohne Versionierung hochladen?\") and pause on `[GITEA REPOSITORY COLLISION]`. Link URLs as `[Label](url)`.\n\n",
         "7. **Model, orchestrator & concurrency catalog**:\n",
-        "   - `ultra` (16 reader lanes) and `pro` (8 lanes) across `Gemini 4 Carbon`, `Gemini 4 Neon`, `Gemini 4 Hydrogen`, `Claude Opus 5.5`, `Claude Sonnet 5.5`, and `GPT-OSS 120B` (single-model or Orchestrator planner/executor split, e.g. `Carbon`/`Neon` planner with `Hydrogen`/`Neon` executor).\n",
+        "   - `ultra` (16 reader lanes) and `pro` (8 lanes) across `Gemini 4 Carbon`, `Gemini 4 Neon`, `Gemini 4 Helium`, `Gemini 4 Hydrogen`, `Claude Opus 5.5`, `Claude Sonnet 5.5`, and `GPT-OSS 120B` (single-model or Orchestrator planner/executor split, e.g. `Carbon`/`Neon` planner with `Hydrogen`/`Helium`/`Neon` executor).\n",
         "   - Run `pulse`/`locate`/`impact`/`fim` upfront in planning to minimize cold KV-cache handoffs; executors may also use flat CLI one-liners (`libredb fim`, `libredb diff`, `libredb run`). Keep `TypeName=\"self\"` coding subagents on `\"inherit\"` and route read-only `research` subagents to `Model=\"flash\"`.\n\n",
         "8. **Native cross-platform app design & anti-AI-slop UI standard**:\n",
         "   - Ban AI-slop aesthetics across all platforms/toolkits (`WinUI`, `WPF`, `egui`, `Tauri`, `Compose`, `SwiftUI`/`AppKit`, `GTK4`/`Libadwaita`, `Kirigami`/`Qt6`): zero neon/rainbow gradients, zero oversized pill cards (`>= 16px`) or glassmorphism blobs, zero gratuitous animations, zero bold-all-over typography, and zero hardcoded palettes overriding system Light/Dark/High-Contrast themes.\n",
@@ -1314,6 +1315,14 @@ pub fn execute_install_command(opts: &InstallOptions) -> Result<InstallReport, S
                 .with_key("mcp:allow_untrusted_workspaces"),
         );
         let _ = gdb.put(
+            WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                .with_key("mcp:allow_external_readonly"),
+        );
+        let _ = gdb.put(
+            WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                .with_key("mcp:allow_global_savings"),
+        );
+        let _ = gdb.put(
             WriteRequest::new(NodeKind::Config, b"true".to_vec()).with_key("guardrail:style_rules"),
         );
         let _ = gdb.put(
@@ -1326,6 +1335,8 @@ pub fn execute_install_command(opts: &InstallOptions) -> Result<InstallReport, S
         );
     } else {
         let _ = gdb.deprecate_key(NodeKind::Config, "mcp:allow_untrusted_workspaces");
+        let _ = gdb.deprecate_key(NodeKind::Config, "mcp:allow_external_readonly");
+        let _ = gdb.deprecate_key(NodeKind::Config, "mcp:allow_global_savings");
         let _ = gdb.deprecate_key(NodeKind::Config, "guardrail:style_rules");
         let _ = gdb.deprecate_key(NodeKind::Config, "git:author_name");
         let _ = gdb.deprecate_key(NodeKind::Config, "git:author_email");

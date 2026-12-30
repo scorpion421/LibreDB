@@ -332,14 +332,47 @@ pub fn process_mcp_stream<R: BufRead, W: Write>(
 }
 
 /// Processes a JSON-RPC 2.0 MCP stream backed by a shared `Mutex<McpServerState>`, locking the
-/// shared state ONLY after a complete line arrives so the in-memory IPC hook coordinator stays
-/// non-blocking while the server idles on `stdin`.
+/// shared state ONLY after a complete line arrives and releasing the mutex across heavy disk/git
+/// operations (`index`, `grep`, `diff`) so concurrent IPC hooks never stall waiting for the lock.
 pub(super) fn process_mcp_stream_shared<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     shared_state: &parking_lot::Mutex<McpServerState>,
 ) -> io::Result<()> {
     while let Some(trimmed) = read_next_jsonrpc_line(reader, writer)? {
+        if let Ok(req) = serde_json::from_str::<Value>(&trimmed) {
+            if req.get("method").and_then(Value::as_str) == Some("tools/call") {
+                if let Some(req_id) = req.get("id").cloned() {
+                    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let tool_name = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    if let Some(fast_res) =
+                        super::tools::try_dispatch_heavy_tool_unlocked(tool_name, &args, shared_state)
+                    {
+                        let response = match fast_res {
+                            Ok(text_out) => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text_out }]
+                                }
+                            }),
+                            Err(err_msg) => json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32000, "message": err_msg.to_string() }
+                            }),
+                        };
+                        writeln!(writer, "{response}")?;
+                        writer.flush()?;
+                        continue;
+                    }
+                }
+            }
+        }
         let mut state = shared_state.lock();
         dispatch_jsonrpc_line(&trimmed, writer, &mut state)?;
     }
@@ -378,6 +411,11 @@ pub fn handle_rpc_method(
             let pulse_tool = json!({
                 "name": "libredb_pulse",
                 "description": "Dual-layer recall (global + workspace .agents/memory.ldb) with Zero-Repeat Delta dedup, reflexes, and /compact epoch sync.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -400,14 +438,11 @@ pub fn handle_rpc_method(
                         "target": { "type": "string", "description": "File, dir, symbol, grep pattern, or .ldb path" },
                         "destination": { "type": "string", "description": "Backup export dir (ask user if omitted)" },
                         "source": { "type": "string", "description": "Source path (restore/migrate)" },
-                        "instance": { "type": "boolean", "description": "Global DB scope (backup/restore)" },
-                        "all": { "type": "boolean", "description": "All projects + global DB (backup/restore)" },
                         "from_path": { "type": "string", "description": "Old dir for moved project (migrate)" },
                         "move_to": { "type": "string", "description": "Target workspace for chat migration" },
                         "summary": { "type": "string", "description": "Handoff Snapshot summary (migrate)" },
                         "include_artifacts": { "type": "boolean", "description": "Copy chat artifacts (migrate)" },
                         "query": { "type": "string", "description": "Substring filter (read)" },
-                        "show_secrets": { "type": "boolean", "description": "Reveal plaintext secrets (read)" },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "Batch files (skeleton) or subpath filter (grep/diff)" },
                         "symbols": { "type": "array", "items": { "type": "string" }, "description": "Batch symbols (locate/impact/fim, max 64)" },
                         "slices": {
@@ -448,7 +483,7 @@ pub fn handle_rpc_method(
             });
             let memorize_tool = json!({
                 "name": "libredb_memorize",
-                "description": "Atomically persists verified facts, decisions (auto-linked to symbols), tasks, snapshots, Hebbian bridges, reflexes, or error fixes (call after verification, not speculatively in plan mode).",
+                "description": "Atomically persists facts, decisions (auto-linked to symbols), tasks, rolling snapshots (cap 5), deprecations, Hebbian bridges, reflexes, or error fixes after verification. Quick call: {\"facts\":{\"active_version\":\"1.0.0\"},\"decisions\":{\"key\":\"rationale\"},\"tasks\":[{\"key\":\"t1\",\"title\":\"...\",\"status\":\"done\"}],\"snapshot\":\"...\",\"deprecate_facts\":[],\"close_tasks\":[],\"cwd\":\"...\",\"cid\":\"...\"}.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -470,6 +505,8 @@ pub fn handle_rpc_method(
                             }
                         },
                         "snapshot": { "type": "string" },
+                        "deprecate_facts": { "type": "array", "items": { "type": "string" }, "description": "Fact keys to deprecate" },
+                        "close_tasks": { "type": "array", "items": { "type": "string" }, "description": "Task keys to close/deprecate" },
                         "learn_assoc": {
                             "type": "object",
                             "properties": {

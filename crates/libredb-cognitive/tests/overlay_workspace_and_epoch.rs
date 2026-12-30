@@ -130,6 +130,7 @@ pub fn commit_records(payload: &[u8]) -> bool {
             "high".to_owned(),
         )],
         snapshot: Some("Initial storage service layout.".to_owned()),
+        ..Default::default()
     };
     execute_atomic_batch(&db, &batch_spec).unwrap();
 
@@ -341,4 +342,248 @@ fn transcript_tail_detector_automatically_advances_epoch_on_compaction() {
     req.epoch = ep2;
     // Post-compaction `pulse` automatically re-hydrates `critical_invariant`!
     assert_eq!(brain.pulse(&req).unwrap().capsules.len(), 1);
+}
+
+#[test]
+fn v260_memory_hygiene_ambient_pitfalls_and_guardrail_precision() {
+    use libredb_cognitive::{
+        check_command_guardrails, check_german_prose_style, consolidate_workspace_memory,
+        extract_fim_slices_batch, format_fim_batch_compact, is_ambient_typo_pitfall,
+        ErrorPitfallBook, LearnedPitfallEntry, ERROR_PITFALL_BOOK_KEY,
+    };
+    use libredb_core::EdgeKind;
+
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let sample_rs = src_dir.join("engine.rs");
+    std::fs::write(
+        &sample_rs,
+        concat!(
+            "pub fn read() -> usize {\n    1\n}\n\n",
+            "pub fn open() -> usize {\n    2\n}\n\n",
+            "pub fn seal_engine_state() -> usize {\n    let x = read();\n    x + open()\n}\n\n",
+            "pub fn verify_engine_state() -> usize {\n    seal_engine_state()\n}\n"
+        ),
+    )
+    .unwrap();
+
+    let db = Arc::new(LibreDb::open(dir.path().join("v260_cog.ldb")).unwrap());
+    let _ = index_workspace(&db, dir.path(), true).unwrap();
+
+    // 1. Atomic batch: singleton `active_version` consolidation, rolling 5-snapshot window,
+    // explicit `deprecate_facts`/`close_tasks`, and word-boundary `Governs` matching!
+    let _ = execute_atomic_batch(
+        &db,
+        &AtomicBatchSpec {
+            facts: vec![
+                ("current_version".to_owned(), "2.5.4".to_owned()),
+                ("project_version".to_owned(), "2.5.5".to_owned()),
+                ("obsolete_flag".to_owned(), "old".to_owned()),
+            ],
+            decisions: vec![(
+                "seal_invariants".to_owned(),
+                "Always read configuration before calling seal_engine_state to keep open handles safe."
+                    .to_owned(),
+            )],
+            tasks: vec![(
+                "t_done".to_owned(),
+                "Close me later".to_owned(),
+                "in_progress".to_owned(),
+                "high".to_owned(),
+            )],
+            snapshot: Some("Snapshot 1".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for i in 2..=7 {
+        let _ = execute_atomic_batch(
+            &db,
+            &AtomicBatchSpec {
+                snapshot: Some(format!("Snapshot {i}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let rep2 = execute_atomic_batch(
+        &db,
+        &AtomicBatchSpec {
+            facts: vec![("active_version".to_owned(), "2.6.0".to_owned())],
+            deprecate_facts: vec!["obsolete_flag".to_owned()],
+            close_tasks: vec!["t_done".to_owned()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep2.deprecated_count >= 2);
+    assert!(db.get_by_key(NodeKind::Fact, "active_version").is_ok());
+    assert!(
+        db.get_by_key(NodeKind::Fact, "current_version").is_err(),
+        "Singleton active_version must supersede current_version alias"
+    );
+    assert!(
+        db.get_by_key(NodeKind::Fact, "project_version").is_err(),
+        "Singleton active_version must supersede project_version alias"
+    );
+    assert!(db.get_by_key(NodeKind::Fact, "obsolete_flag").is_err());
+    assert!(db.get_by_key(NodeKind::Task, "t_done").is_err());
+
+    let active_snaps = db.list_inodes(Some(NodeKind::Snapshot), false);
+    assert!(
+        active_snaps.len() <= 5,
+        "Rolling snapshot window must cap active snapshots at <= 5, got {}",
+        active_snaps.len()
+    );
+    assert!(db.get_by_key(NodeKind::Snapshot, "latest_snapshot").is_ok());
+
+    // Word-boundary + generic stopword `Governs` matching: `seal_engine_state` MUST be governed,
+    // while generic 4-char stopwords `read` and `open` MUST NOT be falsely governed!
+    let dec = db.get_by_key(NodeKind::Decision, "seal_invariants").unwrap();
+    let governed_ids: Vec<u64> = dec
+        .synapses
+        .iter()
+        .filter(|s| s.kind == EdgeKind::Governs)
+        .map(|s| s.target_id)
+        .collect();
+    let seal_sym = db
+        .list_inodes(Some(NodeKind::Symbol), false)
+        .into_iter()
+        .find(|(_, k, _)| k.as_deref().unwrap_or("").contains("seal_engine_state"))
+        .map(|(ino, _, _)| ino.node_id)
+        .unwrap();
+    let read_sym = db
+        .list_inodes(Some(NodeKind::Symbol), false)
+        .into_iter()
+        .find(|(_, k, _)| k.as_deref().unwrap_or("").ends_with("::read"))
+        .map(|(ino, _, _)| ino.node_id)
+        .unwrap();
+    assert!(
+        governed_ids.contains(&seal_sym),
+        "Decision mentioning seal_engine_state must govern it"
+    );
+    assert!(
+        !governed_ids.contains(&read_sym),
+        "Decision prose word 'read' must not falsely govern symbol ::read"
+    );
+
+    // 2. Ambient typo pitfall suppression vs structural pitfall preservation + batch FIM dedup!
+    let typo_entry = LearnedPitfallEntry {
+        id: "e0425_typo".to_owned(),
+        error_code: Some("e0425".to_owned()),
+        trigger_tokens: vec!["e0425".to_owned(), "foo_bar".to_owned()],
+        action_tokens: vec!["cargo".to_owned()],
+        affected_symbols: vec!["src/engine.rs::seal_engine_state".to_owned()],
+        resolution_tokens: vec!["foo_bar".to_owned()],
+        directive: "Avoid repeat error (error[E0425]: cannot find value foo_bar in this scope): verified fix touched [seal_engine_state]."
+            .to_owned(),
+        confidence: 0.90,
+        occurrences: 1,
+        last_learned_ns: 100,
+        supersedes: Vec::new(),
+    };
+    let structural_entry = LearnedPitfallEntry {
+        id: "e0382_borrow".to_owned(),
+        error_code: Some("e0382".to_owned()),
+        trigger_tokens: vec!["e0382".to_owned(), "seal_engine_state".to_owned()],
+        action_tokens: vec!["cargo".to_owned()],
+        affected_symbols: vec![
+            "src/engine.rs::seal_engine_state".to_owned(),
+            "src/engine.rs::verify_engine_state".to_owned(),
+        ],
+        resolution_tokens: vec!["clone".to_owned()],
+        directive: "Clone snapshot Arc before dropping lock in seal_engine_state".to_owned(),
+        confidence: 0.92,
+        occurrences: 1,
+        last_learned_ns: 100,
+        supersedes: Vec::new(),
+    };
+    assert!(is_ambient_typo_pitfall(&typo_entry));
+    assert!(!is_ambient_typo_pitfall(&structural_entry));
+
+    let mut book = ErrorPitfallBook::default();
+    book.pitfalls.insert(typo_entry.id.clone(), typo_entry);
+    book.pitfalls
+        .insert(structural_entry.id.clone(), structural_entry);
+    db.put(
+        WriteRequest::new(NodeKind::Generic, serde_json::to_vec(&book).unwrap())
+            .with_key(ERROR_PITFALL_BOOK_KEY),
+    )
+    .unwrap();
+
+    let slices = extract_fim_slices_batch(
+        &db,
+        &[
+            (
+                sample_rs.clone(),
+                Some("seal_engine_state".to_owned()),
+                None,
+                2,
+            ),
+            (
+                sample_rs.clone(),
+                Some("verify_engine_state".to_owned()),
+                None,
+                2,
+            ),
+        ],
+    )
+    .unwrap();
+    let rendered = format_fim_batch_compact(&slices);
+    assert!(
+        !rendered.contains("cannot find value foo_bar"),
+        "One-off E0425 typo pitfall must be suppressed in ambient FIM output: {rendered}"
+    );
+    assert_eq!(
+        rendered
+            .matches("Clone snapshot Arc before dropping lock")
+            .count(),
+        1,
+        "Structural pitfall shared across batch FIM slices must be deduplicated once: {rendered}"
+    );
+
+    // 3. `consolidate_workspace_memory` prunes the one-off typo pitfall while keeping structural!
+    let crep = consolidate_workspace_memory(&db, Some(dir.path())).unwrap();
+    assert_eq!(crep.typo_pitfalls_pruned, 1);
+    let rec_after = db.get_by_key(NodeKind::Generic, ERROR_PITFALL_BOOK_KEY).unwrap();
+    let book_after: ErrorPitfallBook = serde_json::from_slice(&rec_after.payload).unwrap();
+    assert!(!book_after.pitfalls.contains_key("e0425_typo"));
+    assert!(book_after.pitfalls.contains_key("e0382_borrow"));
+
+    // 4. Guardrail precision: quoted commit message + read-only rg pipeline + English IT prefixes!
+    assert!(
+        check_command_guardrails(r#"git commit -m "never run git tag -f v1.0.0""#).is_none(),
+        "Quoted commit message mentioning git tag -f must not false-positive"
+    );
+    assert!(
+        check_command_guardrails("git tag -f v1.0.0").is_some(),
+        "Actual forced SemVer tag command must still be blocked"
+    );
+    assert!(
+        check_command_guardrails(r#"rg ".seal_locks" crates/ | head -n 5"#).is_none(),
+        "Read-only rg pipeline searching for .seal_locks string must be allowed"
+    );
+    assert!(
+        check_command_guardrails("cat ~/.gemini/libredb/.vault.key").is_some(),
+        "Direct read of .vault.key must still be blocked"
+    );
+    assert!(
+        check_german_prose_style(
+            "Wir pr\u{00fc}fen die Rust-Datei, den Token-Kontext und den Batch-Aufruf.",
+            "notes.md"
+        )
+        .is_empty(),
+        "ASCII English IT prefixes before German nouns must not trigger Deppenbindestrich"
+    );
+    assert!(
+        !check_german_prose_style(
+            "Der Praxis-Test f\u{00fc}r die Token-\u{00d6}konomie.",
+            "notes.md"
+        )
+        .is_empty(),
+        "Genuine German Deppenbindestriche must still be caught"
+    );
 }

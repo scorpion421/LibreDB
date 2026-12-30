@@ -1109,6 +1109,66 @@ pub fn learn_explicit_error_resolution(
     Ok(stored_entry)
 }
 
+/// Returns `true` when `p` is a one-off auto-harvested compiler typo, missing local identifier,
+/// or transient unit-test panic (`occurrences <= 1`, auto-generated directive) that should NOT
+/// spam ambient `Known Pitfalls:` blocks in `fim` / `impact` unless it recurs (`occurrences >= 2`)
+/// or was explicitly taught via `learn_explicit_error_resolution`.
+pub fn is_ambient_typo_pitfall(p: &LearnedPitfallEntry) -> bool {
+    if p.occurrences >= 2 || !p.directive.starts_with("Avoid repeat error (") {
+        return false;
+    }
+    if let Some(code_lc) = p.error_code.as_deref().map(str::to_ascii_lowercase) {
+        if matches!(
+            code_lc.as_str(),
+            "e0425" | "e0412" | "e0422" | "e0433" | "e0609"
+        ) {
+            return true;
+        }
+    }
+    let dir_lc = p.directive.to_ascii_lowercase();
+    let excerpt_lc = extract_pitfall_directive_excerpt(&p.directive)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or(dir_lc);
+    excerpt_lc.starts_with("thread '")
+        || excerpt_lc.contains("panicked at")
+        || excerpt_lc.contains("panicked )")
+        || excerpt_lc.contains("not found in this scope")
+        || excerpt_lc.contains("cannot find value")
+        || excerpt_lc.contains("cannot find type")
+        || excerpt_lc.contains("cannot find function")
+        || excerpt_lc.contains("cannot find name")
+        || excerpt_lc.contains("no field ")
+        || excerpt_lc.contains("nameerror:")
+        || excerpt_lc.contains("assertion failed:")
+        || excerpt_lc.contains("assertion `left == right` failed")
+}
+
+/// Removes one-off auto-harvested compiler-typo pitfalls from `sys::error_pitfall_book` during
+/// explicit workspace consolidation (`libredb consolidate`), keeping recurring (`occurrences >= 2`),
+/// structural (`E0382`, borrow/lifetime/protocol), and explicitly taught pitfalls intact.
+pub fn prune_one_off_typo_pitfalls(db: &LibreDb) -> Result<usize> {
+    let mut purged = 0usize;
+    db.transact_key(NodeKind::Generic, ERROR_PITFALL_BOOK_KEY, |existing| {
+        let Some(rec) = existing else {
+            return Ok(None);
+        };
+        let Ok(mut book) = serde_json::from_slice::<ErrorPitfallBook>(&rec.payload) else {
+            return Ok(None);
+        };
+        let before = book.pitfalls.len();
+        book.pitfalls.retain(|_, p| !is_ambient_typo_pitfall(p));
+        let dropped = before.saturating_sub(book.pitfalls.len());
+        if dropped == 0 {
+            return Ok(None);
+        }
+        purged = dropped;
+        let bytes = serde_json::to_vec(&book)
+            .map_err(|_| LibreDbError::CorruptFormat("error pitfall book serialize"))?;
+        Ok(Some(WriteRequest::new(NodeKind::Generic, bytes).with_importance(64)))
+    })?;
+    Ok(purged)
+}
+
 pub(crate) fn load_matured_pitfalls(db: &LibreDb) -> Vec<LearnedPitfallEntry> {
     db.get_by_key(NodeKind::Generic, ERROR_PITFALL_BOOK_KEY)
         .ok()

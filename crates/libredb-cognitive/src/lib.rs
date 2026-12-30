@@ -20,16 +20,17 @@ pub use guardrail::{
     audit_workspace_guardrails, audit_workspace_guardrails_with_prefixes,
     check_command_guardrails, check_german_prose_style, check_text_guardrails,
     check_text_guardrails_with_mode, check_text_guardrails_with_options,
-    is_sensitive_staged_file, is_test_or_scratch_path, GuardrailAuditReport, GuardrailViolation,
+    is_prose_style_target_file, is_sensitive_staged_file, is_synthetic_test_fixture_path,
+    is_test_or_scratch_path, GuardrailAuditReport, GuardrailViolation,
 };
 pub use learning::{
-    extract_error_file_hint, format_learning_report, is_banal_syntax_error,
-    is_code_learning_eligible_path, is_non_causal_error_noise, learn_explicit_error_resolution,
-    learning_state_report, record_error_cue, record_search_miss_cue_with_source,
-    sanitize_learning_artifacts, ErrorPitfallBook, LearnedPitfallEntry, LearningCounters,
-    LearningStateReport, MissCueSource, PendingErrorCue, PendingServedBridge,
-    ACTIVE_PITFALL_MIN_CONFIDENCE, BRIDGE_REFUTE_DECAY, ERROR_PITFALL_BOOK_KEY,
-    PENDING_ERROR_CUES_KEY, PENDING_SERVED_BRIDGES_KEY,
+    extract_error_file_hint, format_learning_report, is_ambient_typo_pitfall,
+    is_banal_syntax_error, is_code_learning_eligible_path, is_non_causal_error_noise,
+    learn_explicit_error_resolution, learning_state_report, prune_one_off_typo_pitfalls,
+    record_error_cue, record_search_miss_cue_with_source, sanitize_learning_artifacts,
+    ErrorPitfallBook, LearnedPitfallEntry, LearningCounters, LearningStateReport, MissCueSource,
+    PendingErrorCue, PendingServedBridge, ACTIVE_PITFALL_MIN_CONFIDENCE, BRIDGE_REFUTE_DECAY,
+    ERROR_PITFALL_BOOK_KEY, PENDING_ERROR_CUES_KEY, PENDING_SERVED_BRIDGES_KEY,
 };
 pub use overlay::OverlayBrain;
 pub use reflex::{
@@ -42,22 +43,23 @@ pub use skeleton::{
     FileSkeleton, SectionSpan, SymbolContract,
 };
 pub use transcript::{
-    create_subagent_handoff, execute_atomic_batch, is_compaction_checkpoint_line,
-    sync_transcript_epoch, transcript_epoch_bytes_grown, AtomicBatchReport, AtomicBatchSpec,
-    TaskCapsule, TranscriptEpochState,
+    consolidate_workspace_memory, create_subagent_handoff, execute_atomic_batch,
+    is_compaction_checkpoint_line, sync_transcript_epoch, transcript_epoch_bytes_grown,
+    AtomicBatchReport, AtomicBatchSpec, ConsolidateReport, TaskCapsule, TranscriptEpochState,
 };
 pub use workspace::{
-    extract_fim_slice, format_fim_batch_compact, format_grep_report_compact,
-    format_impact_batch_compact, format_impact_compact, format_locate_compact, grep_workspace,
-    has_project_root_marker, index_workspace, index_workspace_with_exclusions, locate_symbols,
-    normalize_workspace_display_label, query_symbol_impact, query_symbols_impact_batch,
-    reconcile_tentative_edits, record_search_miss_cue, stage_tentative_file_edit,
-    strip_verbatim_display_label, sync_single_file_symbols, CoChangePartner, FimSliceBundle,
-    FimSliceRequest, GrepMatchItem, PendingMissCue, SymbolCueBridgeBook, SymbolImpactReport,
-    SymbolLocationMatch, TentativeFileEdit, WorkspaceGrepOptions, WorkspaceGrepReport,
-    WorkspaceIndexReport, MAX_BATCH_FIM_SLICES, MAX_BATCH_SYMBOL_QUERIES,
+    extract_fim_slice, extract_fim_slices_batch, format_fim_batch_compact,
+    format_grep_report_compact, format_impact_batch_compact, format_impact_compact,
+    format_locate_compact, grep_workspace, has_project_root_marker, index_workspace,
+    index_workspace_with_exclusions, locate_symbols, normalize_workspace_display_label,
+    query_symbol_impact, query_symbols_impact_batch, reconcile_tentative_edits,
+    record_search_miss_cue, stage_tentative_file_edit, stage_tentative_file_edit_with_old_bytes,
+    strip_verbatim_display_label, sync_single_file_symbols, BatchImpactContext, CoChangePartner,
+    FimSliceBundle, FimSliceRequest, GrepMatchItem, PendingMissCue, SymbolCueBridgeBook,
+    SymbolImpactReport, SymbolLocationMatch, TentativeFileEdit, WorkspaceGrepOptions,
+    WorkspaceGrepReport, WorkspaceIndexReport, MAX_BATCH_FIM_SLICES, MAX_BATCH_SYMBOL_QUERIES,
     MAX_LOCATE_MATCHES_PER_QUERY, PENDING_MISS_CUES_KEY, SYMBOL_CUE_BRIDGES_KEY,
-    TENTATIVE_EDIT_PREFIX,
+    TENTATIVE_EDIT_PREFIX, WORKSPACE_GRAPH_DIRTY_KEY,
 };
 
 use libredb_core::{EdgeKind, LibreDb, NodeFlags, NodeKind, Result};
@@ -113,6 +115,9 @@ pub struct PulseResponse {
     pub tokens_emitted: u32,
     pub tokens_saved_by_delta: u32,
     pub coalesced_io_reads: usize,
+    /// Total token size of the scored candidate pool before budget truncation (capped at 16,384).
+    #[serde(default)]
+    pub candidate_pool_tokens: u32,
 }
 
 impl PulseResponse {
@@ -484,6 +489,10 @@ impl CognitiveEngine {
                 let _ = learning::record_error_cue(&self.db, err_str, None);
             }
         }
+        let raw_reflex_tokens: u32 = raw_reflexes
+            .iter()
+            .map(|rf| rf.token_count.max(1))
+            .fold(0u32, |a, b| a.saturating_add(b));
         let mut fired_reflexes = Vec::new();
         for rf in raw_reflexes {
             let tracking_id = rf.node_id;
@@ -507,6 +516,11 @@ impl CognitiveEngine {
 
         // 2. Score candidates 100% in RAM (`0` payload disk reads!).
         let ranked = self.score_candidates_in_ram(&req.query);
+        let candidate_pool_tokens = ranked
+            .iter()
+            .map(|c| c.token_count.max(1))
+            .fold(raw_reflex_tokens, |a, b| a.saturating_add(b))
+            .min(16_384);
         if ranked.is_empty() && fired_reflexes.is_empty() {
             let _ = learning::record_search_miss_cue_with_source(
                 &self.db,
@@ -601,6 +615,8 @@ impl CognitiveEngine {
             tokens_emitted: used_tokens,
             tokens_saved_by_delta: saved_by_delta,
             coalesced_io_reads: io_reads,
+            candidate_pool_tokens: candidate_pool_tokens
+                .max(used_tokens.saturating_add(saved_by_delta)),
         })
     }
 

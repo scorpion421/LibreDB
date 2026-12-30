@@ -405,6 +405,10 @@ mod win_pipe {
     }
 
     fn current_user_sid_string() -> io::Result<String> {
+        static CACHED_SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        if let Some(sid) = CACHED_SID.get() {
+            return Ok(sid.clone());
+        }
         let mut tok: RawHandle = core::ptr::null_mut();
         let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) };
         if ok == 0 {
@@ -442,14 +446,23 @@ mod win_pipe {
             return Err(io::Error::last_os_error());
         }
         let user_sid_ptr = unsafe { *(aligned_buf.as_ptr() as *const *const c_void) };
-        sid_ptr_to_string(user_sid_ptr)
+        let sid = sid_ptr_to_string(user_sid_ptr)?;
+        let _ = CACHED_SID.set(sid.clone());
+        Ok(sid)
     }
 
     fn build_owner_only_sd() -> io::Result<LocalMem> {
-        let user_sid = current_user_sid_string()?;
-        // Protected DACL granting full pipe access only to current user, LocalSystem, and Administrators.
-        let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)(A;;GA;;;BA)");
-        let wide_sddl = to_wide_null(&sddl);
+        static CACHED_WIDE_SDDL: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+        let wide_sddl: &[u16] = if let Some(cached) = CACHED_WIDE_SDDL.get() {
+            cached.as_slice()
+        } else {
+            let user_sid = current_user_sid_string()?;
+            // Protected DACL granting full pipe access only to current user, LocalSystem, and Administrators.
+            let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)(A;;GA;;;BA)");
+            let wide = to_wide_null(&sddl);
+            let _ = CACHED_WIDE_SDDL.set(wide);
+            CACHED_WIDE_SDDL.get().unwrap().as_slice()
+        };
         let mut sd_ptr: *mut c_void = core::ptr::null_mut();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(

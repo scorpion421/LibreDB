@@ -45,10 +45,10 @@ impl OverlayBrain {
             project_db.sync_from_disk_if_changed()?;
         }
         let last_global_seq = match &global_db {
-            Some(gdb) => gdb.stats()?.commit_seq,
+            Some(gdb) => gdb.commit_seq(),
             None => 0,
         };
-        let last_project_seq = project_db.stats()?.commit_seq;
+        let last_project_seq = project_db.commit_seq();
         let global = match global_db {
             Some(gdb) => Some(CognitiveEngine::open_db(gdb)?),
             None => None,
@@ -78,14 +78,14 @@ impl OverlayBrain {
     pub fn refresh_if_needed(&mut self) -> Result<()> {
         if let Some(ref mut g) = self.global {
             g.db().sync_from_disk_if_changed()?;
-            let g_seq = g.db().stats()?.commit_seq;
+            let g_seq = g.db().commit_seq();
             if g_seq != self.last_global_seq.load(Ordering::Relaxed) {
                 g.refresh_indices()?;
                 self.last_global_seq.store(g_seq, Ordering::Relaxed);
             }
         }
         self.project.db().sync_from_disk_if_changed()?;
-        let p_seq = self.project.db().stats()?.commit_seq;
+        let p_seq = self.project.db().commit_seq();
         if p_seq != self.last_project_seq.load(Ordering::Relaxed) {
             self.project.refresh_indices()?;
             self.last_project_seq.store(p_seq, Ordering::Relaxed);
@@ -156,11 +156,13 @@ impl OverlayBrain {
             },
         );
 
+        let mut raw_reflex_tokens = 0u32;
         for (is_global, rf) in proj_rf
             .into_iter()
             .map(|r| (false, r))
             .chain(glob_rf.into_iter().map(|r| (true, r)))
         {
+            raw_reflex_tokens = raw_reflex_tokens.saturating_add(rf.token_count.max(1));
             let ns_id = if is_global {
                 GLOBAL_LAYER_TAG | rf.node_id
             } else {
@@ -272,6 +274,12 @@ impl OverlayBrain {
                 .then_with(|| a.1.node_id.cmp(&b.1.node_id))
         });
 
+        let candidate_pool_tokens = merged
+            .iter()
+            .map(|(_, c)| c.token_count.max(1))
+            .fold(raw_reflex_tokens, |a, b| a.saturating_add(b))
+            .min(16_384);
+
         // 3. Filter via `SessionState` BEFORE hydrating any extents from disk!
         let mut to_fetch_proj: Vec<ScoredInodeCandidate> = Vec::new();
         let mut to_fetch_glob: Vec<ScoredInodeCandidate> = Vec::new();
@@ -334,6 +342,8 @@ impl OverlayBrain {
 
         // Phase 3c: Fill remaining budget across unselected high-signal candidates in score order.
         let fill_skill_floor = (glob_peak * 0.55).max(1.35);
+        let has_local_candidates = fresh.iter().any(|(is_global, _)| !*is_global);
+        let single_global_rule_cap = ((req.token_budget as u64 * 35) / 100).max(160) as u32;
         let mut any_picked = picked.iter().any(|&p| p);
         for (idx, (is_global, cand)) in fresh.iter().enumerate() {
             if picked[idx] {
@@ -343,7 +353,9 @@ impl OverlayBrain {
                 && (any_picked || !fired_reflexes.is_empty())
                 && matches!(
                     cand.kind,
-                    libredb_core::NodeKind::Skill | libredb_core::NodeKind::SkillSection
+                    libredb_core::NodeKind::Skill
+                        | libredb_core::NodeKind::SkillSection
+                        | libredb_core::NodeKind::Rule
                 )
                 && !cand.via_bridge
                 && cand.score < fill_skill_floor
@@ -352,6 +364,13 @@ impl OverlayBrain {
                 continue;
             }
             let tok = cand.token_count.max(1);
+            if *is_global
+                && has_local_candidates
+                && cand.kind == libredb_core::NodeKind::Rule
+                && tok > single_global_rule_cap
+            {
+                continue;
+            }
             if used_tokens.saturating_add(tok) <= req.token_budget
                 || (!any_picked && fired_reflexes.is_empty() && tok <= req.token_budget)
             {
@@ -428,8 +447,8 @@ impl OverlayBrain {
         if session_dirty {
             if let Some(ref sess) = session {
                 sess.save(self.project.db())?;
-                let after_seq = self.project.db().stats()?.commit_seq;
-                self.last_project_seq.store(after_seq, Ordering::Relaxed);
+                self.last_project_seq
+                    .store(self.project.db().commit_seq(), Ordering::Relaxed);
             }
         }
 
@@ -440,6 +459,8 @@ impl OverlayBrain {
             tokens_emitted: used_tokens,
             tokens_saved_by_delta: saved_by_delta,
             coalesced_io_reads: proj_io + glob_io,
+            candidate_pool_tokens: candidate_pool_tokens
+                .max(used_tokens.saturating_add(saved_by_delta)),
         })
     }
 }

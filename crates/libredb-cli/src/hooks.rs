@@ -401,6 +401,7 @@ fn evaluate_pre_tool_payload_inner(
         };
         let proj_db_ro = trusted_ws.as_ref().and_then(|(_, db_opt)| db_opt.as_deref());
 
+        let mut pre_read_target_bytes: Option<Option<Vec<u8>>> = None;
         if target_file != "<tool_input>" {
             let custom_protected = crate::security::load_config_list(
                 global_db_ro.as_deref(),
@@ -418,14 +419,31 @@ fn evaluate_pre_tool_payload_inner(
                     "reason": format!("LibreDB Control-Plane Guardrail Blocked Write: {reason}")
                 });
             }
+            // Read `target_file` ONCE for both `check_ambiguous_multi_edit_hazard` and
+            // `simulate_post_edit_bytes` / `stage_tentative_file_edit_with_old_bytes` (3x -> 1x disk reads!).
+            let target_p = Path::new(target_file);
+            if matches!(
+                tool_name,
+                "write_file"
+                    | "write_to_file"
+                    | "edit_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+            ) {
+                pre_read_target_bytes = Some(read_bounded_target_file_once(target_p));
+            }
             if crate::security::load_bool_config(
                 global_db_ro.as_deref(),
                 proj_db_ro,
                 "guardrail:multi_edit_guard",
                 true,
             ) {
-                if let Some(reason) = check_ambiguous_multi_edit_hazard(
-                    Path::new(target_file),
+                let raw_slice = pre_read_target_bytes
+                    .as_ref()
+                    .and_then(|opt| opt.as_deref());
+                if let Some(reason) = check_ambiguous_multi_edit_hazard_with_bytes(
+                    target_p,
+                    raw_slice,
                     target_file,
                     tool_name,
                     &args,
@@ -476,6 +494,7 @@ fn evaluate_pre_tool_payload_inner(
                 "guardrail:style_rules",
                 false,
             );
+            let is_prose_file = libredb_cognitive::is_prose_style_target_file(target_file);
             let is_full_file = matches!(tool_name, "write_file" | "write_to_file")
                 && args.get("Append").and_then(Value::as_bool) != Some(true);
             for txt in texts_to_check {
@@ -485,7 +504,7 @@ fn evaluate_pre_tool_payload_inner(
                     is_full_file,
                     &custom_prefixes,
                 );
-                if enforce_style {
+                if enforce_style && is_prose_file {
                     violations.extend(libredb_cognitive::check_german_prose_style(
                         txt,
                         target_file,
@@ -493,7 +512,8 @@ fn evaluate_pre_tool_payload_inner(
                 }
                 if let Some(first_crit) = violations.into_iter().find(|v| {
                     v.severity == "CRITICAL"
-                        && (enforce_style
+                        && v.rule != "keep-a-changelog-format"
+                        && ((enforce_style && is_prose_file)
                             || !matches!(
                                 v.rule.as_str(),
                                 "no-em-en-dash"
@@ -517,13 +537,23 @@ fn evaluate_pre_tool_payload_inner(
             if let Some((ref ws_root, ref preopened_db)) = trusted_ws {
                 let target_path = Path::new(target_file);
                 let cid_transcript = resolve_cid_and_transcript(payload);
+                if let (Some(ref mut st), Some((ref cid, _))) =
+                    (ram_state.as_deref_mut(), &cid_transcript)
+                {
+                    if preopened_db.is_some() {
+                        st.record_verified_cid_workspace(cid, ws_root);
+                    }
+                }
+                let old_bytes_arg: Option<Option<&[u8]>> = pre_read_target_bytes
+                    .as_ref()
+                    .map(|opt| opt.as_deref());
                 let _ = record_working_set_edit(
                     ws_root,
                     preopened_db.clone(),
                     target_path,
+                    old_bytes_arg,
                     tool_name,
                     &args,
-                    global_db_ro.as_deref(),
                     cid_transcript.as_ref().map(|(c, p)| (c.as_str(), p.as_path())),
                 );
             }
@@ -667,6 +697,11 @@ fn evaluate_pre_invocation_payload_inner(
     global_ldb_opt: Option<&Path>,
     mut ram_state: Option<&mut crate::mcp::McpServerState>,
 ) -> Result<Value, Box<dyn std::error::Error>> {
+    let invocation_num = payload
+        .get("invocationNum")
+        .or_else(|| payload.get("invocation_num"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let (cid_opt, transcript_opt) = match resolve_cid_and_transcript(payload) {
         Some((c, tp)) => (Some(c), Some(tp)),
         None => (None, None),
@@ -684,21 +719,34 @@ fn evaluate_pre_invocation_payload_inner(
     // Forward ONLY host-verified `workspacePaths` (never transcript-inferred paths) into live
     // MCP server RAM and the protected `.host_roots.json` session bridge BEFORE early-returning on
     // clean brand-new workspaces that do not yet contain `.agents/memory.ldb`.
+    // On mid-turn `invocationNum > 0`, skip redundant `.host_roots.json` disk writes when RAM already tracks them.
     let host_ws_roots = extract_host_workspace_paths(payload);
     if !host_ws_roots.is_empty() {
         if let Some(ref mut st) = ram_state {
             st.register_host_session_roots(&host_ws_roots);
         }
-        if let Some(ref gp) = effective_global_path {
-            if gp.is_file() {
-                if let Some(gdir) = gp.parent() {
-                    crate::security::record_host_session_workspace_roots(gdir, &host_ws_roots);
+        if invocation_num == 0 || ram_state.is_none() {
+            if let Some(ref gp) = effective_global_path {
+                if gp.is_file() {
+                    if let Some(gdir) = gp.parent() {
+                        crate::security::record_host_session_workspace_roots(gdir, &host_ws_roots);
+                    }
                 }
             }
         }
     }
 
-    let ws_root = resolve_hook_workspace(payload, transcript_opt.as_deref())
+    // Dynamic verified workspace binding: if this conversation already performed an authorized
+    // `TRUSTED_LOCAL_DB` MCP call or verified `PreToolUse` edit in a target project, anchor
+    // `PreInvocation` to that verified project instead of blindly pinning to `workspacePaths[0]`.
+    let verified_cid_ws = cid_opt.as_deref().and_then(|cid| {
+        ram_state
+            .as_deref()
+            .and_then(|st| st.lookup_verified_cid_workspace(cid))
+            .filter(|root| root.join(".agents").join("memory.ldb").is_file())
+    });
+    let ws_root = verified_cid_ws
+        .or_else(|| resolve_hook_workspace(payload, transcript_opt.as_deref()))
         .filter(|root| !crate::security::is_private_brain_workspace(root));
     let target_ldb: Option<PathBuf> = ws_root
         .as_ref()
@@ -712,6 +760,52 @@ fn evaluate_pre_invocation_payload_inner(
     // workspace actually creates project memory rather than polluting random folders.
     if !mem_ldb_path.is_file() {
         return Ok(json!({ "injectSteps": [] }));
+    }
+
+    // Ultra-fast RAM short-circuit for mid-turn steps (`invocationNum > 0`):
+    // Performs ONLY one `O(1)` `metadata().len()` syscall (`0` DB opens, `0` transcript opens,
+    // `0` `fsync`s, `0` `telemetry.ldb` writes) unless transcript rotated/compacted or crossed the
+    // Pre-Compact threshold.
+    if invocation_num > 0 {
+        if let (Some(ref mut st), Some(ref cid), Some(ref root)) =
+            (ram_state.as_deref_mut(), &cid_opt, &ws_root)
+        {
+            let ws_norm = crate::security::normalize_workspace_key(root);
+            let hint_kb = crate::security::load_u64_config(
+                st.global_db.as_deref(),
+                None,
+                "pre_compact_hint_kb",
+                DEFAULT_PRE_COMPACT_HINT_KB,
+            );
+            if let Some(entry) = st.pre_inv_fast_cache.get_mut(cid) {
+                if entry.ws_norm == ws_norm {
+                    let file_len_opt = transcript_opt
+                        .as_deref()
+                        .and_then(|tp| std::fs::metadata(tp).ok())
+                        .map(|m| m.len());
+                    let fast_ok = match file_len_opt {
+                        None => true,
+                        Some(fl) => {
+                            let no_trunc = fl >= entry.last_file_len;
+                            let small_step = fl.saturating_sub(entry.last_file_len) < 128 * 1024;
+                            let below_pre_compact = hint_kb == 0
+                                || entry.pre_compact_hint_epoch >= entry.epoch
+                                || fl.saturating_sub(entry.epoch_start_byte_offset)
+                                    < hint_kb.saturating_mul(1024);
+                            if no_trunc && small_step && below_pre_compact {
+                                entry.last_file_len = fl;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if fast_ok {
+                        return Ok(json!({ "injectSteps": [] }));
+                    }
+                }
+            }
+        }
     }
 
     let mut cached_gdb_opt: Option<Option<Arc<LibreDb>>> = if let Some(ref mut st) = ram_state {
@@ -798,7 +892,7 @@ fn evaluate_pre_invocation_payload_inner(
 
     let harvested_errors = if let (Some(ref cid), Some(ref tp)) = (&cid_opt, &transcript_opt) {
         if tp.is_file() {
-            harvest_recent_transcript_errors(&proj_db, cid, tp, true)
+            harvest_recent_transcript_errors(&proj_db, cid, tp, false)
         } else {
             Vec::new()
         }
@@ -860,6 +954,10 @@ fn evaluate_pre_invocation_payload_inner(
                         let grown_bytes =
                             libredb_cognitive::transcript_epoch_bytes_grown(&proj_db, cid);
                         if let Some(hydrated_max_cog_id) = hydrated_max_cog_id_opt {
+                            let cur_hydrated_tok = cur_json
+                                .get("hydrated_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(280);
                             if hint_kb > 0
                                 && prior_hint_epoch < epoch
                                 && grown_bytes >= hint_kb.saturating_mul(1024)
@@ -871,6 +969,7 @@ fn evaluate_pre_invocation_payload_inner(
                                     "dedup_token": dedup_token,
                                     "inferred_workspace": ws_key,
                                     "hydrated_max_cog_id": hydrated_max_cog_id,
+                                    "hydrated_tokens": cur_hydrated_tok,
                                     "pre_compact_hint_epoch": epoch,
                                 });
                                 if let Ok(bytes) = serde_json::to_vec(&updated_cur) {
@@ -880,14 +979,33 @@ fn evaluate_pre_invocation_payload_inner(
                                             .with_importance(64),
                                     );
                                 }
+                                if let (Some(ref mut st), Some(ref root)) =
+                                    (ram_state.as_deref_mut(), &ws_root)
+                                {
+                                    let fl = transcript_opt
+                                        .as_deref()
+                                        .and_then(|tp| std::fs::metadata(tp).ok())
+                                        .map_or(0, |m| m.len());
+                                    st.put_pre_inv_fast_entry(
+                                        cid,
+                                        crate::mcp::PreInvocationFastEntry {
+                                            ws_norm: crate::security::normalize_workspace_key(root),
+                                            epoch,
+                                            last_file_len: fl,
+                                            epoch_start_byte_offset: fl.saturating_sub(grown_bytes),
+                                            pre_compact_hint_epoch: epoch,
+                                        },
+                                    );
+                                }
                                 let grown_kb = grown_bytes / 1024;
                                 let hint = format!(
                                     "[LibreDB Pre-Compact] Transcript grew to {grown_kb} KiB in epoch {epoch} with no memory write yet; persist open architectural decisions or task state via libredb_memorize before compaction."
                                 );
                                 let emitted_tok = ((hint.len() + 3) / 4) as u64;
+                                // Record honest Pre-Compact hint cost without inflating baseline savings.
                                 let evt = crate::telemetry::TelemetryEvent::HookHydration {
                                     dedup_skipped: true,
-                                    baseline_tokens: 420,
+                                    baseline_tokens: emitted_tok,
                                     emitted_tokens: emitted_tok,
                                 };
                                 if let Some(ref root) = ws_root {
@@ -906,26 +1024,54 @@ fn evaluate_pre_invocation_payload_inner(
                         }
                     }
 
-                    let evt = crate::telemetry::TelemetryEvent::HookHydration {
-                        dedup_skipped: true,
-                        baseline_tokens: 420,
-                        emitted_tokens: 0,
-                    };
-                    if let Some(ref root) = ws_root {
-                        crate::telemetry::record_workspace_event(root, evt);
-                    } else {
-                        crate::telemetry::record_event(evt);
+                    let cur_hydrated_tok = cur_json
+                        .get("hydrated_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(280);
+                    if let (Some(ref mut st), Some(ref root)) =
+                        (ram_state.as_deref_mut(), &ws_root)
+                    {
+                        let fl = transcript_opt
+                            .as_deref()
+                            .and_then(|tp| std::fs::metadata(tp).ok())
+                            .map_or(0, |m| m.len());
+                        let grown = libredb_cognitive::transcript_epoch_bytes_grown(&proj_db, cid);
+                        st.put_pre_inv_fast_entry(
+                            cid,
+                            crate::mcp::PreInvocationFastEntry {
+                                ws_norm: crate::security::normalize_workspace_key(root),
+                                epoch,
+                                last_file_len: fl,
+                                epoch_start_byte_offset: fl.saturating_sub(grown),
+                                pre_compact_hint_epoch: prior_hint_epoch,
+                            },
+                        );
+                    }
+                    // Count at most ONE dedup-skipped hydration per user turn (`invocationNum == 0`),
+                    // never inflating telemetry on mid-turn tool-loop callbacks (`invocationNum > 0`).
+                    if invocation_num == 0 {
+                        let evt = crate::telemetry::TelemetryEvent::HookHydration {
+                            dedup_skipped: true,
+                            baseline_tokens: cur_hydrated_tok,
+                            emitted_tokens: 0,
+                        };
+                        if let Some(ref root) = ws_root {
+                            crate::telemetry::record_workspace_event(root, evt);
+                        } else {
+                            crate::telemetry::record_event(evt);
+                        }
                     }
                     return Ok(json!({ "injectSteps": [] }));
                 }
             }
         }
+        let max_cog_now = max_cognitive_node_id(&proj_db);
         let next_cur = json!({
             "conversation_id": cid,
             "epoch_count": epoch,
             "dedup_token": dedup_token,
             "inferred_workspace": ws_key,
-            "hydrated_max_cog_id": max_cognitive_node_id(&proj_db),
+            "hydrated_max_cog_id": max_cog_now,
             "pre_compact_hint_epoch": prior_hint_epoch,
         });
         if let Ok(bytes) = serde_json::to_vec(&next_cur) {
@@ -970,7 +1116,19 @@ fn evaluate_pre_invocation_payload_inner(
         "guardrail:style_rules",
         false,
     );
-    let hydration_cap = if enforce_style {
+    // Avoid duplicating the 36-token style line on live personal installs when `AGENTS.md` is
+    // already loaded directly into the system prompt by the Antigravity plugin.
+    let style_already_in_plugin_agents = global_ldb_opt.is_none()
+        && user_home_dir()
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("libredb")
+            .join("rules")
+            .join("AGENTS.md")
+            .is_file();
+    let append_style_line = enforce_style && !style_already_in_plugin_agents;
+    let hydration_cap = if append_style_line {
         MAX_PRE_INVOCATION_BYTES.saturating_sub(STYLE_INVARIANT.len() + 1)
     } else {
         MAX_PRE_INVOCATION_BYTES
@@ -983,7 +1141,7 @@ fn evaluate_pre_invocation_payload_inner(
         error_hint,
         hydration_cap,
     );
-    if enforce_style
+    if append_style_line
         && !context_block.is_empty()
         && context_block.len() + STYLE_INVARIANT.len() + 1 <= MAX_PRE_INVOCATION_BYTES
     {
@@ -995,6 +1153,43 @@ fn evaluate_pre_invocation_payload_inner(
     } else {
         let emitted_tok = ((context_block.len() + 3) / 4) as u64;
         let baseline_tok = ((naive_baseline_bytes + 3) / 4) as u64;
+        if let Some(ref cid) = cid_opt {
+            let proj_cur_key = format!("sys::pre_inv_dedup::{cid}");
+            let max_cog_now = max_cognitive_node_id(&proj_db);
+            let cur_with_tok = json!({
+                "conversation_id": cid,
+                "epoch_count": epoch,
+                "dedup_token": dedup_token,
+                "inferred_workspace": ws_key,
+                "hydrated_max_cog_id": max_cog_now,
+                "hydrated_tokens": emitted_tok,
+                "pre_compact_hint_epoch": 0u32,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&cur_with_tok) {
+                let _ = proj_db.put(
+                    WriteRequest::new(NodeKind::TranscriptCursor, bytes)
+                        .with_key(proj_cur_key)
+                        .with_importance(64),
+                );
+            }
+            if let (Some(ref mut st), Some(ref root)) = (ram_state.as_deref_mut(), &ws_root) {
+                let fl = transcript_opt
+                    .as_deref()
+                    .and_then(|tp| std::fs::metadata(tp).ok())
+                    .map_or(0, |m| m.len());
+                let grown = libredb_cognitive::transcript_epoch_bytes_grown(&proj_db, cid);
+                st.put_pre_inv_fast_entry(
+                    cid,
+                    crate::mcp::PreInvocationFastEntry {
+                        ws_norm: crate::security::normalize_workspace_key(root),
+                        epoch,
+                        last_file_len: fl,
+                        epoch_start_byte_offset: fl.saturating_sub(grown),
+                        pre_compact_hint_epoch: 0,
+                    },
+                );
+            }
+        }
         let evt = crate::telemetry::TelemetryEvent::HookHydration {
             dedup_skipped: false,
             baseline_tokens: baseline_tok.max(emitted_tok),
@@ -1193,6 +1388,105 @@ pub fn extract_prompt_hint(payload: &Value, transcript_opt: Option<&Path>) -> Op
 /// Priority reservation guarantees that `BM25`-matched `Decision` and `Fact` capsules are never
 /// evicted by verbose tasks, handoffs, or recency filler. Unsealed `WorkingSet` and `Symbol` nodes
 /// are NEVER read here.
+/// Returns a compact `Workspace Topology: N crates (...)` line (`<= 60` tokens) when `ws_root`
+/// is a multi-crate Cargo workspace with `> 3` members.
+fn collect_cargo_workspace_topology_line(ws_root: &Path) -> Option<String> {
+    let cargo_toml = ws_root.join("Cargo.toml");
+    let text = std::fs::read_to_string(&cargo_toml).ok()?;
+    if !text.contains("[workspace]") {
+        return None;
+    }
+    let mut in_members = false;
+    let mut members: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if !in_members {
+            if t.starts_with("members") && t.contains('[') {
+                in_members = true;
+                for part in t.split('"').skip(1).step_by(2) {
+                    let leaf = part.rsplit('/').next().unwrap_or(part).trim();
+                    if !leaf.is_empty() && !leaf.contains('*') {
+                        members.push(leaf.to_owned());
+                    }
+                }
+                if t.contains(']') {
+                    break;
+                }
+            }
+        } else {
+            for part in t.split('"').skip(1).step_by(2) {
+                let leaf = part.rsplit('/').next().unwrap_or(part).trim();
+                if !leaf.is_empty() && !leaf.contains('*') {
+                    members.push(leaf.to_owned());
+                }
+            }
+            if t.contains(']') {
+                break;
+            }
+        }
+    }
+    if members.len() <= 3 {
+        return None;
+    }
+    let total = members.len();
+    let shown: Vec<String> = members.into_iter().take(10).collect();
+    let suffix = if total > shown.len() {
+        format!(", +{} more", total - shown.len())
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Workspace Topology: {total} crates ({}{suffix})",
+        shown.join(", ")
+    ))
+}
+
+/// Returns `true` when a `NodeKind::Task` payload has a closed/completed status token.
+fn is_closed_task_payload(task_text: &str) -> bool {
+    let first_line = task_text.lines().next().unwrap_or(task_text);
+    let low = first_line.to_ascii_lowercase();
+    if let Some(after_pipe) = low.split_once('|').map(|(_, r)| r) {
+        let status_tok = after_pipe
+            .split(['|', ']'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if matches!(
+            status_tok,
+            "done"
+                | "complete"
+                | "completed"
+                | "closed"
+                | "cancelled"
+                | "canceled"
+                | "resolved"
+                | "archived"
+        ) {
+            return true;
+        }
+    }
+    low.contains(" completed ")
+        || low.contains("| done |")
+        || low.contains("| completed |")
+        || low.contains("| closed |")
+        || low.contains("| cancelled |")
+}
+
+/// Extracts a versioned series bucket name for facts/decisions (`bench_v*` or `v<digits>_*`)
+/// so recency slots keep at most 1 entry per versioned release series instead of filling all
+/// hydration slots with historical release summaries.
+fn version_series_bucket(key_opt: Option<&str>) -> Option<&'static str> {
+    let k = key_opt?.trim().to_ascii_lowercase();
+    if k.starts_with("bench_v") {
+        return Some("bench_v");
+    }
+    let b = k.as_bytes();
+    if b.len() >= 4 && b[0] == b'v' && b[1].is_ascii_digit() && k.contains('_') {
+        return Some("release_v");
+    }
+    None
+}
+
 fn build_project_memory_hydration_with_cap(
     proj_db: &LibreDb,
     ws_root: Option<&Path>,
@@ -1205,22 +1499,28 @@ fn build_project_memory_hydration_with_cap(
     if let Some(ref g) = git_line_opt {
         naive_baseline_bytes += g.len() + 1;
     }
+    if let Some(topo_line) = ws_root.and_then(collect_cargo_workspace_topology_line) {
+        naive_baseline_bytes += topo_line.len() + 1;
+        git_line_opt = Some(match git_line_opt {
+            Some(g) => format!("{g}\n{topo_line}"),
+            None => topo_line,
+        });
+    }
 
     let inodes = proj_db.list_inodes(None, false);
-    let mut task_ids: Vec<u64> = Vec::new();
+    let mut task_ids: Vec<(u64, usize)> = Vec::new();
     let mut handoff_ids: Vec<u64> = Vec::new();
-    let mut decision_ids: Vec<u64> = Vec::new();
-    let mut fact_ids: Vec<(u64, u64)> = Vec::new();
+    let mut decision_ids: Vec<(u64, Option<String>)> = Vec::new();
+    let mut fact_ids: Vec<(u64, u64, Option<String>)> = Vec::new();
     let mut active_symbol_count: usize = 0;
 
-    for (ino, _, _) in &inodes {
+    for (ino, key_opt, _) in &inodes {
         if !ino.flags.is_live_active() {
             continue;
         }
         match ino.kind {
             NodeKind::Task => {
-                naive_baseline_bytes += (ino.token_count as usize) * 4;
-                task_ids.push(ino.node_id);
+                task_ids.push((ino.node_id, (ino.token_count as usize) * 4));
             }
             NodeKind::Handoff => {
                 naive_baseline_bytes += (ino.token_count as usize) * 4;
@@ -1228,11 +1528,11 @@ fn build_project_memory_hydration_with_cap(
             }
             NodeKind::Decision => {
                 naive_baseline_bytes += (ino.token_count as usize) * 4;
-                decision_ids.push(ino.node_id);
+                decision_ids.push((ino.node_id, key_opt.clone()));
             }
             NodeKind::Fact => {
                 naive_baseline_bytes += (ino.token_count as usize) * 4;
-                fact_ids.push((ino.updated_ns, ino.node_id));
+                fact_ids.push((ino.updated_ns, ino.node_id, key_opt.clone()));
             }
             // Security invariant: NEVER hydrate WorkingSet, Symbol, Generic, or TranscriptCursor payloads;
             // only surface a compact integer readiness summary for live Symbol inodes when > 0.
@@ -1315,8 +1615,9 @@ fn build_project_memory_hydration_with_cap(
     let mut bm25_dec_lines: Vec<String> = Vec::new();
     let mut recency_dec_lines: Vec<String> = Vec::new();
     if !decision_ids.is_empty() {
-        decision_ids.sort_by(|a, b| b.cmp(a));
-        let live_dec_set: std::collections::HashSet<u64> = decision_ids.iter().copied().collect();
+        decision_ids.sort_by(|a, b| b.0.cmp(&a.0));
+        let live_dec_set: std::collections::HashSet<u64> =
+            decision_ids.iter().map(|(id, _)| *id).collect();
         let mut bm25_dids: Vec<u64> = Vec::with_capacity(2);
         if let Some((q, ref idx)) = bm25_opt {
             for hit in idx.search(q, Some(&[NodeKind::Decision]), 4) {
@@ -1329,12 +1630,30 @@ fn build_project_memory_hydration_with_cap(
             }
         }
         let mut all_dids = bm25_dids.clone();
-        for &did in &decision_ids {
+        let mut seen_dec_series: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
+        for (did, k_opt) in &decision_ids {
             if all_dids.len() >= 3 {
                 break;
             }
-            if !all_dids.contains(&did) {
-                all_dids.push(did);
+            if all_dids.contains(did) {
+                continue;
+            }
+            if let Some(bucket) = version_series_bucket(k_opt.as_deref()) {
+                if !seen_dec_series.insert(bucket) {
+                    continue;
+                }
+            }
+            all_dids.push(*did);
+        }
+        if all_dids.len() < 3 {
+            for (did, _) in &decision_ids {
+                if all_dids.len() >= 3 {
+                    break;
+                }
+                if !all_dids.contains(did) {
+                    all_dids.push(*did);
+                }
             }
         }
         if let Ok((recs, _)) = proj_db.get_many_coalesced(&all_dids) {
@@ -1366,7 +1685,7 @@ fn build_project_memory_hydration_with_cap(
     if !fact_ids.is_empty() {
         fact_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         let live_fact_set: std::collections::HashSet<u64> =
-            fact_ids.iter().map(|&(_, id)| id).collect();
+            fact_ids.iter().map(|(_, id, _)| *id).collect();
         let mut bm25_fids: Vec<u64> = Vec::with_capacity(2);
         if let Some((q, ref idx)) = bm25_opt {
             for hit in idx.search(q, Some(&[NodeKind::Fact]), 4) {
@@ -1380,12 +1699,30 @@ fn build_project_memory_hydration_with_cap(
         }
         let target_fact_cap = if bm25_fids.is_empty() { 5 } else { 6 };
         let mut all_fids = bm25_fids.clone();
-        for &(_, id) in &fact_ids {
+        let mut seen_fact_series: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
+        for (_, id, k_opt) in &fact_ids {
             if all_fids.len() >= target_fact_cap {
                 break;
             }
-            if !all_fids.contains(&id) {
-                all_fids.push(id);
+            if all_fids.contains(id) {
+                continue;
+            }
+            if let Some(bucket) = version_series_bucket(k_opt.as_deref()) {
+                if !seen_fact_series.insert(bucket) {
+                    continue;
+                }
+            }
+            all_fids.push(*id);
+        }
+        if all_fids.len() < target_fact_cap {
+            for (_, id, _) in &fact_ids {
+                if all_fids.len() >= target_fact_cap {
+                    break;
+                }
+                if !all_fids.contains(id) {
+                    all_fids.push(*id);
+                }
             }
         }
         if let Ok((recs, _)) = proj_db.get_many_coalesced(&all_fids) {
@@ -1414,20 +1751,19 @@ fn build_project_memory_hydration_with_cap(
     let mut open_task_lines: Vec<String> = Vec::new();
     let mut omitted_open_tasks = false;
     if !task_ids.is_empty() {
-        task_ids.sort_unstable();
-        if let Ok((recs, _)) = proj_db.get_many_coalesced(&task_ids) {
-            let all_open: Vec<String> = recs
-                .into_iter()
-                .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
-                .filter(|t| {
-                    let low = t.to_ascii_lowercase();
-                    !low.contains(" completed ")
-                        && !low.contains("| done |")
-                        && !low.contains("| completed |")
-                        && !low.contains("| closed |")
-                        && !low.contains("| cancelled |")
-                })
-                .collect();
+        task_ids.sort_by_key(|(id, _)| *id);
+        let raw_tids: Vec<u64> = task_ids.iter().map(|(id, _)| *id).collect();
+        let est_bytes_by_id: std::collections::HashMap<u64, usize> =
+            task_ids.into_iter().collect();
+        if let Ok((recs, _)) = proj_db.get_many_coalesced(&raw_tids) {
+            let mut all_open: Vec<String> = Vec::new();
+            for r in recs {
+                let text = String::from_utf8_lossy(&r.payload).into_owned();
+                if !is_closed_task_payload(&text) {
+                    naive_baseline_bytes += est_bytes_by_id.get(&r.node_id).copied().unwrap_or(0);
+                    all_open.push(text);
+                }
+            }
             omitted_open_tasks = all_open.len() > 3;
             for t in all_open.into_iter().take(3) {
                 let first = t.lines().next().unwrap_or(&t).trim();
@@ -1962,8 +2298,17 @@ fn check_multi_edit_pair(
     None
 }
 
-fn check_ambiguous_multi_edit_hazard(
+fn read_bounded_target_file_once(target_file: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(target_file).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SIMULATED_SOURCE_BYTES {
+        return None;
+    }
+    std::fs::read(target_file).ok()
+}
+
+fn check_ambiguous_multi_edit_hazard_with_bytes(
     target_file: &Path,
+    pre_read_bytes: Option<&[u8]>,
     display_file: &str,
     tool_name: &str,
     args: &Value,
@@ -1974,13 +2319,15 @@ fn check_ambiguous_multi_edit_hazard(
     ) {
         return None;
     }
-    let meta = std::fs::symlink_metadata(target_file).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SIMULATED_SOURCE_BYTES
-    {
-        return None;
-    }
-    let raw_bytes = std::fs::read(target_file).ok()?;
-    let cur = std::str::from_utf8(&raw_bytes).ok()?;
+    let owned_bytes: Vec<u8>;
+    let raw_bytes: &[u8] = match pre_read_bytes {
+        Some(b) => b,
+        None => {
+            owned_bytes = read_bounded_target_file_once(target_file)?;
+            &owned_bytes
+        }
+    };
+    let cur = std::str::from_utf8(raw_bytes).ok()?;
     let file_uses_crlf = cur.contains("\r\n");
 
     if tool_name == "multi_replace_file_content" {
@@ -2119,6 +2466,7 @@ fn apply_in_ram_replacement(
 /// `FNV-1a` (`SKELETON_HASH_SEED`) matches the exact bytes the IDE tool writes to disk.
 fn simulate_post_edit_bytes(
     target_file: &Path,
+    pre_read_old_bytes: Option<Option<&[u8]>>,
     tool_name: &str,
     args: &Value,
 ) -> Option<(Option<u64>, Vec<u8>, u64)> {
@@ -2138,24 +2486,27 @@ fn simulate_post_edit_bytes(
                 .and_then(Value::as_bool)
                 == Some(true);
             let mut pre_hash = None;
-            if let Ok(meta) = std::fs::symlink_metadata(target_file) {
-                if meta.file_type().is_symlink()
-                    || !meta.is_file()
-                    || meta.len() > MAX_SIMULATED_SOURCE_BYTES
-                {
-                    return None;
+            let owned_existing: Option<Vec<u8>>;
+            let existing_slice: Option<&[u8]> = match pre_read_old_bytes {
+                Some(opt) => opt,
+                None => {
+                    owned_existing = read_bounded_target_file_once(target_file);
+                    owned_existing.as_deref()
                 }
-                let mut buf = std::fs::read(target_file).ok()?;
+            };
+            if let Some(existing) = existing_slice {
                 pre_hash = Some(libredb_core::crc::hash_key(
                     libredb_cognitive::skeleton::SKELETON_HASH_SEED,
-                    &buf,
+                    existing,
                 ));
                 if is_append {
-                    if (buf.len() as u64).saturating_add(content.len() as u64)
+                    if (existing.len() as u64).saturating_add(content.len() as u64)
                         > MAX_SIMULATED_SOURCE_BYTES
                     {
                         return None;
                     }
+                    let mut buf = Vec::with_capacity(existing.len() + content.len());
+                    buf.extend_from_slice(existing);
                     buf.extend_from_slice(content.as_bytes());
                     let raw_tok = ((buf.len() + 3) / 4) as u64;
                     return Some((pre_hash, buf, raw_tok));
@@ -2166,19 +2517,20 @@ fn simulate_post_edit_bytes(
             Some((pre_hash, bytes, raw_tok))
         }
         "edit_file" | "replace_file_content" => {
-            let meta = std::fs::symlink_metadata(target_file).ok()?;
-            if meta.file_type().is_symlink()
-                || !meta.is_file()
-                || meta.len() > MAX_SIMULATED_SOURCE_BYTES
-            {
-                return None;
-            }
-            let raw_bytes = std::fs::read(target_file).ok()?;
+            let owned_bytes: Vec<u8>;
+            let raw_bytes: &[u8] = match pre_read_old_bytes {
+                Some(Some(b)) => b,
+                Some(None) => return None,
+                None => {
+                    owned_bytes = read_bounded_target_file_once(target_file)?;
+                    &owned_bytes
+                }
+            };
             let pre_hash = Some(libredb_core::crc::hash_key(
                 libredb_cognitive::skeleton::SKELETON_HASH_SEED,
-                &raw_bytes,
+                raw_bytes,
             ));
-            let cur = std::str::from_utf8(&raw_bytes).ok()?;
+            let cur = std::str::from_utf8(raw_bytes).ok()?;
             let file_uses_crlf = cur.contains("\r\n");
             let target_str = args
                 .get("Target")
@@ -2219,19 +2571,20 @@ fn simulate_post_edit_bytes(
             Some((pre_hash, post_bytes, raw_tok))
         }
         "multi_replace_file_content" => {
-            let meta = std::fs::symlink_metadata(target_file).ok()?;
-            if meta.file_type().is_symlink()
-                || !meta.is_file()
-                || meta.len() > MAX_SIMULATED_SOURCE_BYTES
-            {
-                return None;
-            }
-            let raw_bytes = std::fs::read(target_file).ok()?;
+            let owned_bytes: Vec<u8>;
+            let raw_bytes: &[u8] = match pre_read_old_bytes {
+                Some(Some(b)) => b,
+                Some(None) => return None,
+                None => {
+                    owned_bytes = read_bounded_target_file_once(target_file)?;
+                    &owned_bytes
+                }
+            };
             let pre_hash = Some(libredb_core::crc::hash_key(
                 libredb_cognitive::skeleton::SKELETON_HASH_SEED,
-                &raw_bytes,
+                raw_bytes,
             ));
-            let mut cur = std::str::from_utf8(&raw_bytes).ok()?.to_owned();
+            let mut cur = std::str::from_utf8(raw_bytes).ok()?.to_owned();
             let file_uses_crlf = cur.contains("\r\n");
             let chunks = args.get("ReplacementChunks")?.as_array()?;
             if chunks.is_empty() {
@@ -2291,9 +2644,9 @@ fn record_working_set_edit(
     ws_root: &Path,
     preopened_db: Option<Arc<LibreDb>>,
     target_file: &Path,
+    pre_read_old_bytes: Option<Option<&[u8]>>,
     tool_name: &str,
     args: &Value,
-    global_db: Option<&LibreDb>,
     cid_transcript: Option<(&str, &Path)>,
 ) -> Result<(), String> {
     if crate::security::is_private_brain_workspace(ws_root) {
@@ -2304,28 +2657,8 @@ fn record_working_set_edit(
     if preopened_db.is_none() && !ldb_path.exists() && !db_sibling.exists() {
         return Ok(());
     }
-    let is_net = preopened_db
-        .as_ref()
-        .is_some_and(|db| db.is_network_share())
-        || libredb_core::io::detect_network_path(&ldb_path);
-    let _ws_lock = match global_db.filter(|_| !crate::security::is_private_brain_workspace(ws_root)) {
-        Some(gdb) => {
-            if is_net {
-                let Some(guard) = crate::security::WorkspaceTrustLockGuard::try_acquire_bounded(
-                    gdb, ws_root, 250,
-                )?
-                else {
-                    return Ok(());
-                };
-                Some(guard)
-            } else {
-                Some(crate::security::WorkspaceTrustLockGuard::acquire(
-                    gdb, ws_root,
-                )?)
-            }
-        }
-        None => None,
-    };
+    // `WorkingSet` and `TranscriptCursor` are unsealed operational kinds already serialized by
+    // `LibreDb`'s own `IpcWriteGuard`, so no `.seal_locks` OS lock is required here.
     let proj_db = match preopened_db {
         Some(db) => {
             let _ = db.sync_from_disk_if_changed();
@@ -2334,32 +2667,32 @@ fn record_working_set_edit(
         None => open_project_ldb_silent(&ldb_path)?,
     };
 
-    let _deferred = proj_db
-        .is_network_share()
-        .then(|| proj_db.begin_deferred_sync());
+    // Batch all hook WorkingSet/TranscriptCursor writes into a single `fsync` on both local and
+    // network disks (eliminating 4-8 redundant `FlushFileBuffers` calls per edit).
+    let _deferred = proj_db.begin_deferred_sync();
 
     // Harvest any unseen non-banal transcript/task errors BEFORE staging the edit so
     // error cue timestamps causally precede the staged TentativeFileEdit (`edit_ns >= recorded_at_ns`).
     if let Some((cid, tp)) = cid_transcript {
         if tp.is_file() {
-            let _ =
-                harvest_recent_transcript_errors(&proj_db, cid, tp, !proj_db.is_network_share());
+            let _ = harvest_recent_transcript_errors(&proj_db, cid, tp, false);
         }
     }
 
     // Stage tentative predicted edit in `WorkingSet` (`tentative_edit::<rel>`) without mutating
     // live `NodeKind::Symbol` contracts until actual disk bytes are verified on subsequent access.
     if let Some((pre_hash, post_bytes, raw_tok)) =
-        simulate_post_edit_bytes(target_file, tool_name, args)
+        simulate_post_edit_bytes(target_file, pre_read_old_bytes, tool_name, args)
     {
         if let Ok((_, promoted_prior, saved_prior)) =
-            libredb_cognitive::stage_tentative_file_edit(
+            libredb_cognitive::stage_tentative_file_edit_with_old_bytes(
                 &proj_db,
                 ws_root,
                 target_file,
                 pre_hash,
                 &post_bytes,
                 raw_tok,
+                pre_read_old_bytes,
             )
         {
             if promoted_prior > 0 {
@@ -2419,9 +2752,6 @@ fn record_working_set_edit(
                 .with_importance(180),
         )
         .map_err(|e| e.to_string())?;
-    if !proj_db.is_network_share() {
-        let _ = proj_db.maybe_auto_compact();
-    }
     Ok(())
 }
 
@@ -4521,6 +4851,206 @@ fn unique_end() {
         );
 
         drop(pdb);
+        drop(gdb);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn v260_fast_path_prose_only_style_and_clean_hydration() {
+        use libredb_core::{LibreDb, NodeKind, WriteRequest};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("libredb_v260_hooks_{}_{}", std::process::id(), nanos));
+        let _ = fs::remove_dir_all(&base_dir);
+        let ws_a = base_dir.join("ws_a");
+        let ws_b = base_dir.join("ws_b");
+        fs::create_dir_all(ws_a.join(".agents")).unwrap();
+        fs::create_dir_all(ws_b.join(".agents")).unwrap();
+        fs::write(
+            ws_b.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/c\", \"crates/d\"]\n",
+        )
+        .unwrap();
+
+        let global_path = base_dir.join("customizations.ldb");
+        let gdb = LibreDb::open(&global_path).unwrap();
+        gdb.put(
+            WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                .with_key("guardrail:style_rules"),
+        )
+        .unwrap();
+
+        let pdb_a = LibreDb::open(ws_a.join(".agents").join("memory.ldb")).unwrap();
+        pdb_a
+            .put(WriteRequest::new(NodeKind::Fact, b"ws = A".to_vec()).with_key("ws_name"))
+            .unwrap();
+        crate::security::seal_workspace_memory(&gdb, &pdb_a, &ws_a).unwrap();
+
+        let pdb_b = LibreDb::open(ws_b.join(".agents").join("memory.ldb")).unwrap();
+        pdb_b
+            .put(
+                WriteRequest::new(NodeKind::Fact, b"bench 254".to_vec())
+                    .with_key("bench_v254_old"),
+            )
+            .unwrap();
+        pdb_b
+            .put(
+                WriteRequest::new(NodeKind::Fact, b"bench 255".to_vec())
+                    .with_key("bench_v255_new"),
+            )
+            .unwrap();
+        pdb_b
+            .put(
+                WriteRequest::new(NodeKind::Fact, b"2.6.0".to_vec()).with_key("active_version"),
+            )
+            .unwrap();
+        pdb_b
+            .put(
+                WriteRequest::new(NodeKind::Task, b"[t1] Old finished | done | high".to_vec())
+                    .with_key("t1"),
+            )
+            .unwrap();
+        pdb_b
+            .put(
+                WriteRequest::new(
+                    NodeKind::Task,
+                    b"[t2] Active milestone | in_progress | high".to_vec(),
+                )
+                .with_key("t2"),
+            )
+            .unwrap();
+        crate::security::seal_workspace_memory(&gdb, &pdb_b, &ws_b).unwrap();
+
+        // 1. PreInvocation RAM fast-path (`invocationNum > 0`) + active CID workspace redirect +
+        // closed-task filter + version-series collapse + Workspace Topology!
+        let transcript = base_dir.join("transcript.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"USER_INPUT\",\"content\":\"Check architecture\"}\n",
+        )
+        .unwrap();
+        let mut ram_state = crate::mcp::McpServerState::new(None, Some(&global_path)).unwrap();
+        ram_state.record_verified_cid_workspace("cid-v260-fast", &ws_b);
+
+        let r0 = super::evaluate_pre_invocation_payload_with_ram_state(
+            &json!({
+                "conversationId": "cid-v260-fast",
+                "invocationNum": 0,
+                "transcriptPath": transcript.to_string_lossy(),
+                "workspacePaths": [ws_a.to_string_lossy()],
+                "lastUserInput": "Check architecture"
+            }),
+            Some(&global_path),
+            &mut ram_state,
+        )
+        .unwrap();
+        let msg0 = r0["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            msg0.contains("Workspace Topology: 4 crates"),
+            "Expected multi-crate Workspace Topology in ws_b hydration: {msg0}"
+        );
+        assert!(
+            msg0.contains("Active milestone") && !msg0.contains("Old finished"),
+            "Closed '| done |' task must be excluded from PreInvocation hydration: {msg0}"
+        );
+        assert!(
+            !(msg0.contains("bench_v254_old") && msg0.contains("bench_v255_new")),
+            "Version series `bench_v*` must collapse to 1 representative in hydration: {msg0}"
+        );
+
+        // Reload `pdb_b` commit_seq, then fire `invocationNum = 1` -> 0 writes / 0 injections!
+        let seq_after_turn0 = LibreDb::open(ws_b.join(".agents").join("memory.ldb"))
+            .unwrap()
+            .commit_seq();
+        let r1 = super::evaluate_pre_invocation_payload_with_ram_state(
+            &json!({
+                "conversationId": "cid-v260-fast",
+                "invocationNum": 1,
+                "transcriptPath": transcript.to_string_lossy(),
+                "workspacePaths": [ws_a.to_string_lossy()],
+                "lastUserInput": "Check architecture"
+            }),
+            Some(&global_path),
+            &mut ram_state,
+        )
+        .unwrap();
+        assert_eq!(r1["injectSteps"].as_array().unwrap().len(), 0);
+        let seq_after_turn1 = LibreDb::open(ws_b.join(".agents").join("memory.ldb"))
+            .unwrap()
+            .commit_seq();
+        assert_eq!(
+            seq_after_turn1, seq_after_turn0,
+            "invocationNum > 0 RAM fast-path must perform ZERO DB writes / fsyncs"
+        );
+
+        // 2. PreToolUse prose-only style relaxation & synthetic test fixture `.pem` allowance:
+        let code_rs = ws_b.join("src").join("demo.rs");
+        let code_payload = json!({
+            "toolName": "write_file",
+            "toolInput": {
+                "Path": code_rs.to_string_lossy(),
+                "Content": "// UI dash \u{2014} and rocket \u{1F680}\npub fn demo() {}\n"
+            }
+        });
+        let code_resp = super::evaluate_pre_tool_payload(&code_payload, Some(&global_path));
+        assert_eq!(
+            code_resp["decision"], "allow",
+            "Code files (.rs) must not be blocked by prose-only em-dash/emoji style guardrails: {code_resp}"
+        );
+
+        let prose_md = ws_b.join("docs").join("notes.md");
+        let prose_payload = json!({
+            "toolName": "write_file",
+            "toolInput": {
+                "Path": prose_md.to_string_lossy(),
+                "Content": "Der Praxis-Test lief gut.\n"
+            }
+        });
+        let prose_resp = super::evaluate_pre_tool_payload(&prose_payload, Some(&global_path));
+        assert_eq!(
+            prose_resp["decision"], "deny",
+            "Prose markdown (.md) must still enforce German Deppenbindestrich style rules: {prose_resp}"
+        );
+
+        let synth_pem = ws_b.join("tests").join("fixtures").join("dummy.pem");
+        let synth_payload = json!({
+            "toolName": "write_file",
+            "toolInput": {
+                "Path": synth_pem.to_string_lossy(),
+                "Content": "synthetic test fixture data\n"
+            }
+        });
+        let synth_resp = super::evaluate_pre_tool_payload(&synth_payload, Some(&global_path));
+        assert_eq!(
+            synth_resp["decision"], "allow",
+            "Synthetic test fixture .pem under tests/fixtures/ must be allowed: {synth_resp}"
+        );
+
+        let prod_pem = ws_b.join("config").join("prod.pem");
+        let prod_payload = json!({
+            "toolName": "write_file",
+            "toolInput": {
+                "Path": prod_pem.to_string_lossy(),
+                "Content": "real key placeholder\n"
+            }
+        });
+        let prod_resp = super::evaluate_pre_tool_payload(&prod_payload, Some(&global_path));
+        assert_eq!(
+            prod_resp["decision"], "deny",
+            "Non-test .pem file under config/ must STILL be blocked: {prod_resp}"
+        );
+
+        drop(ram_state);
+        drop(pdb_b);
+        drop(pdb_a);
         drop(gdb);
         let _ = fs::remove_dir_all(&base_dir);
     }

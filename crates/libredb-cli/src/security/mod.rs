@@ -40,8 +40,9 @@ pub(crate) use path_policy::canonicalize_with_missing_tail;
 pub use path_policy::is_safe_auto_git_dir;
 
 pub(crate) use seals::{
-    has_config_key_fail_closed, is_mcp_untrusted_workspaces_allowed,
-    is_workspace_path_authorized_synced,
+    has_config_key_fail_closed, is_mcp_external_readonly_allowed,
+    is_mcp_untrusted_workspaces_allowed, is_workspace_path_authorized_synced,
+    is_workspace_memory_trusted_with_db,
 };
 #[cfg(test)]
 pub(crate) use seals::{
@@ -163,25 +164,59 @@ pub fn load_string_config(
     None
 }
 
-/// Checks whether `ws_root`'s `.git/index` tracks `.agents/memory.ldb` or `.agents/memory.db`
-/// in `< 0.05 ms` pure Rust without spawning `git.exe`.
-pub fn is_git_index_tracking_agents_db(ws_root: &Path) -> bool {
+/// Returns `(mtime_ns, file_len)` of `<ws_root>/.git/index` if present and bounded (`<= 16 MiB`),
+/// or `None` when no readable `.git/index` exists. Used as an `O(1)` stat signature for RAM caching.
+pub(crate) fn git_index_stat_sig(ws_root: &Path) -> Option<(u128, u64)> {
     let git_entry = ws_root.join(".git");
-    let index_path = if git_entry.is_dir() {
-        git_entry.join("index")
-    } else {
-        return false;
-    };
-    let Ok(meta) = index_path.metadata() else {
-        return false;
-    };
+    if !git_entry.is_dir() {
+        return None;
+    }
+    let index_path = git_entry.join("index");
+    let meta = index_path.metadata().ok()?;
     if meta.len() == 0 || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    Some((mtime_ns, meta.len()))
+}
+
+/// Checks whether `ws_root`'s `.git/index` tracks `.agents/memory.ldb` or `.agents/memory.db`
+/// in `< 0.05 ms` pure Rust without spawning `git.exe`, memoized in RAM by `(mtime_ns, len)`.
+pub fn is_git_index_tracking_agents_db(ws_root: &Path) -> bool {
+    static CACHE: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashMap<PathBuf, (u128, u64, bool)>>,
+    > = std::sync::OnceLock::new();
+
+    let Some((mtime_ns, len)) = git_index_stat_sig(ws_root) else {
         return false;
+    };
+    let index_path = ws_root.join(".git").join("index");
+    let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    if mtime_ns != 0 {
+        let guard = cache.lock();
+        if let Some(&(c_mtime, c_len, c_tracks)) = guard.get(&index_path) {
+            if c_mtime == mtime_ns && c_len == len {
+                return c_tracks;
+            }
+        }
     }
     let Ok(raw) = fs::read(&index_path) else {
         return false;
     };
-    contains_subslice(&raw, b".agents/memory.ldb") || contains_subslice(&raw, b".agents/memory.db")
+    let tracks =
+        contains_subslice(&raw, b".agents/memory.ldb") || contains_subslice(&raw, b".agents/memory.db");
+    if mtime_ns != 0 {
+        let mut guard = cache.lock();
+        if guard.len() >= 128 && !guard.contains_key(&index_path) {
+            guard.clear();
+        }
+        guard.insert(index_path, (mtime_ns, len, tracks));
+    }
+    tracks
 }
 
 /// Normalizes a workspace path into a canonical lookup key across verbatim UNC, mapped drives, and slashes.
@@ -425,7 +460,21 @@ pub(crate) fn record_host_session_workspace_roots(global_dir: &Path, roots: &[Pa
     state.entries.truncate(MAX_HOST_SESSION_ROOTS);
     if let Ok(bytes) = serde_json::to_vec(&state) {
         write_private_json_atomic(&state_path, &bytes);
+        invalidate_host_roots_cache(&state_path);
     }
+}
+
+type HostRootsCacheMap =
+    std::collections::HashMap<PathBuf, (u128, u64, Vec<HostSessionRootEntry>)>;
+
+fn host_roots_cache() -> &'static parking_lot::Mutex<HostRootsCacheMap> {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<HostRootsCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn invalidate_host_roots_cache(state_path: &Path) {
+    host_roots_cache().lock().remove(state_path);
 }
 
 pub(crate) fn load_active_host_session_workspace_roots(global_dir: &Path) -> Vec<PathBuf> {
@@ -433,12 +482,52 @@ pub(crate) fn load_active_host_session_workspace_roots(global_dir: &Path) -> Vec
         return Vec::new();
     }
     let state_path = global_dir.join(HOST_ROOTS_FILENAME);
-    let Some(state) = read_bounded_sidecar_json::<HostSessionRootsFile>(&state_path) else {
+    if is_symlink_path(&state_path) {
+        return Vec::new();
+    }
+    let Ok(meta) = fs::symlink_metadata(&state_path) else {
         return Vec::new();
     };
+    if !meta.is_file() || meta.len() > MAX_SIDECAR_JSON_BYTES {
+        return Vec::new();
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let len = meta.len();
+
+    let entries = {
+        let cached = if mtime_ns != 0 {
+            host_roots_cache()
+                .lock()
+                .get(&state_path)
+                .filter(|(cm, cl, _)| *cm == mtime_ns && *cl == len)
+                .map(|(_, _, e)| e.clone())
+        } else {
+            None
+        };
+        if let Some(e) = cached {
+            e
+        } else {
+            let Some(state) = read_bounded_sidecar_json::<HostSessionRootsFile>(&state_path) else {
+                return Vec::new();
+            };
+            if mtime_ns != 0 {
+                let mut guard = host_roots_cache().lock();
+                if guard.len() >= 16 && !guard.contains_key(&state_path) {
+                    guard.clear();
+                }
+                guard.insert(state_path, (mtime_ns, len, state.entries.clone()));
+            }
+            state.entries
+        }
+    };
+
     let now = current_unix_secs();
     let mut out = Vec::new();
-    for entry in state.entries {
+    for entry in entries {
         if entry.seen_at > now.saturating_add(300)
             || now.saturating_sub(entry.seen_at) > HOST_SESSION_TTL_SECS
         {

@@ -575,24 +575,55 @@ fn core_fsmonitor_overrides_command(cmd_low: &str) -> bool {
 }
 
 fn is_readonly_code_search_command(cmd_low: &str) -> bool {
-    let single = !cmd_low.contains(';')
-        && !cmd_low.contains("&&")
-        && !cmd_low.contains("||")
-        && !cmd_low.contains('|')
-        && !cmd_low.contains('>');
-    if !single {
+    if cmd_low.contains(';')
+        || cmd_low.contains("&&")
+        || cmd_low.contains("||")
+        || cmd_low.contains('>')
+        || cmd_low.contains(".gemini")
+        || cmd_low.contains("get-content")
+        || cmd_low.contains("cat ")
+        || cmd_low.contains("type ")
+    {
         return false;
     }
-    let trimmed = cmd_low.trim_start();
-    let is_search_bin = trimmed.starts_with("rg ")
-        || trimmed.starts_with("rg.exe ")
-        || trimmed.starts_with("ripgrep ")
-        || trimmed.starts_with("git grep ");
-    let touches_store = trimmed.contains(".gemini")
-        || trimmed.contains("get-content")
-        || trimmed.contains("cat ")
-        || trimmed.contains("type ");
-    is_search_bin && !touches_store
+    let stages = split_command_segments(cmd_low);
+    if stages.is_empty() {
+        return false;
+    }
+    let first = stages[0].trim_start();
+    let is_search_bin = first.starts_with("rg ")
+        || first.starts_with("rg.exe ")
+        || first.starts_with("ripgrep ")
+        || first.starts_with("grep ")
+        || first.starts_with("git grep ")
+        || first.starts_with("git diff ")
+        || first.starts_with("git log ")
+        || first.starts_with("git show ")
+        || first.starts_with("select-string ");
+    if !is_search_bin {
+        return false;
+    }
+    for stage in stages.iter().skip(1) {
+        let st = stage.trim_start();
+        let ok_filter = st.starts_with("head")
+            || st.starts_with("tail")
+            || st.starts_with("wc")
+            || st.starts_with("sort")
+            || st.starts_with("uniq")
+            || st.starts_with("grep ")
+            || st.starts_with("rg ")
+            || st.starts_with("findstr ")
+            || st.starts_with("select-object")
+            || st.starts_with("select ")
+            || st.starts_with("select-string")
+            || st.starts_with("measure-object")
+            || st.starts_with("measure")
+            || st.starts_with("out-string");
+        if !ok_filter {
+            return false;
+        }
+    }
+    true
 }
 
 fn detect_git_exec_or_vault_tamper_command(cmd_low: &str) -> Option<&'static str> {
@@ -990,6 +1021,113 @@ pub fn is_prose_style_target_file(filename: &str) -> bool {
     )
 }
 
+fn is_english_it_hyphen_prefix(l_low: &str) -> bool {
+    matches!(
+        l_low,
+        "rust"
+            | "python"
+            | "cargo"
+            | "git"
+            | "gitea"
+            | "github"
+            | "hook"
+            | "hooks"
+            | "batch"
+            | "hotpath"
+            | "cache"
+            | "diff"
+            | "pulse"
+            | "schema"
+            | "bridge"
+            | "reflex"
+            | "slice"
+            | "guard"
+            | "lock"
+            | "vault"
+            | "seal"
+            | "commit"
+            | "branch"
+            | "release"
+            | "plugin"
+            | "socket"
+            | "pipe"
+            | "heap"
+            | "stack"
+            | "thread"
+            | "async"
+            | "mutex"
+            | "prompt"
+            | "context"
+            | "model"
+            | "agent"
+            | "subagent"
+            | "swarm"
+            | "client"
+            | "server"
+            | "proxy"
+            | "quota"
+            | "metric"
+            | "query"
+            | "index"
+            | "graph"
+            | "node"
+            | "edge"
+            | "crate"
+            | "binary"
+            | "manifest"
+            | "sandbox"
+            | "payload"
+            | "cursor"
+            | "epoch"
+            | "snapshot"
+            | "delta"
+            | "token"
+            | "workspace"
+            | "session"
+            | "memory"
+            | "storage"
+            | "engine"
+            | "kernel"
+            | "module"
+            | "widget"
+            | "theme"
+            | "style"
+            | "layout"
+            | "window"
+            | "screen"
+            | "dialog"
+            | "button"
+            | "panel"
+            | "toolbar"
+            | "sidebar"
+            | "status"
+            | "fluent"
+            | "material"
+            | "swift"
+            | "kotlin"
+            | "dart"
+            | "flutter"
+            | "docker"
+            | "linux"
+            | "windows"
+            | "macos"
+            | "android"
+            | "cloud"
+            | "backup"
+            | "restore"
+            | "import"
+            | "export"
+            | "config"
+            | "debug"
+            | "audit"
+            | "trace"
+    )
+}
+
+fn is_exempt_english_tech_compound(l_low: &str, r_low: &str) -> bool {
+    is_english_it_hyphen_prefix(l_low) && r_low.is_ascii()
+}
+
 fn has_german_word_morphology(word_low: &str) -> bool {
     if word_low
         .chars()
@@ -1145,7 +1283,9 @@ pub fn check_german_prose_style(text: &str, filename: &str) -> Vec<GuardrailViol
             }
             let l_low = left.to_lowercase();
             let r_low = right.to_lowercase();
-            if is_exempt_technical_hyphen_term(&l_low, &r_low) {
+            if is_exempt_technical_hyphen_term(&l_low, &r_low)
+                || is_exempt_english_tech_compound(&l_low, &r_low)
+            {
                 continue;
             }
             if tok.is_ascii()
@@ -1302,6 +1442,29 @@ pub fn is_sensitive_staged_file(rel_path: &str, allowed_patterns: &[String]) -> 
 pub fn is_test_or_scratch_path(path_str: &str) -> bool {
     let norm = path_str.to_ascii_lowercase().replace('\\', "/");
     norm.contains("/brain/") && norm.contains("/scratch/")
+}
+
+/// Returns `true` for synthetic test fixtures, example configs, and scratch probe paths where
+/// dummy `.pem`/`.key` fixtures may legitimately be written during local development.
+pub fn is_synthetic_test_fixture_path(path_str: &str) -> bool {
+    if is_test_or_scratch_path(path_str) {
+        return true;
+    }
+    let norm = path_str.to_ascii_lowercase().replace('\\', "/");
+    let leaf = norm.rsplit('/').next().unwrap_or(&norm);
+    norm.contains("/tests/")
+        || norm.starts_with("tests/")
+        || norm.contains("/test/")
+        || norm.starts_with("test/")
+        || norm.contains("/fixtures/")
+        || norm.contains("/testdata/")
+        || leaf.contains("_test.")
+        || leaf.contains(".test.")
+        || leaf.contains(".example.")
+        || leaf.contains(".sample.")
+        || leaf.starts_with("test_")
+        || leaf.starts_with("dummy_")
+        || leaf.starts_with("mock_")
 }
 
 fn find_emoji_codepoint(s: &str) -> Option<char> {
@@ -1561,31 +1724,65 @@ fn collect_workspace_text_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::
 }
 
 fn contains_forced_git_semver_tag(cmd: &str) -> bool {
-    for segment in cmd.split([';', '|', '&', '\n']) {
-        let words: Vec<&str> = segment.split_whitespace().collect();
-        for win_idx in 0..words.len() {
-            if words[win_idx].eq_ignore_ascii_case("git")
-                && words.get(win_idx + 1).is_some_and(|w| *w == "tag")
+    for segment in split_command_segments(cmd) {
+        let tokens = tokenize_shell_segment(segment);
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let low = tokens[idx].to_ascii_lowercase();
+            if is_env_assignment_token(&tokens[idx])
+                || matches!(low.as_str(), "&" | "env" | "command" | "sudo")
             {
-                let tail = &words[win_idx + 2..];
-                let has_force = tail.iter().any(|&w| {
-                    w == "-f"
-                        || w == "--force"
-                        || (w.starts_with('-') && !w.starts_with("--") && w.contains('f'))
-                });
-                let has_semver = tail.iter().any(|&w| {
-                    let clean = w.strip_prefix('v').or_else(|| w.strip_prefix('V')).unwrap_or(w);
-                    let parts: Vec<&str> = clean.split('.').collect();
-                    parts.len() >= 3
-                        && parts[0].chars().all(|c| c.is_ascii_digit())
-                        && !parts[0].is_empty()
-                        && parts[1].chars().all(|c| c.is_ascii_digit())
-                        && !parts[1].is_empty()
-                });
-                if has_force && has_semver {
-                    return true;
-                }
+                idx += 1;
+                continue;
             }
+            break;
+        }
+        let Some(bin) = tokens.get(idx) else {
+            continue;
+        };
+        let bin_leaf = bin
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(bin)
+            .to_ascii_lowercase();
+        if bin_leaf != "git" && bin_leaf != "git.exe" {
+            continue;
+        }
+        // Skip global git flags (`-C <dir>`, `-c k=v`, `--git-dir=...`, etc.) to find subcommand.
+        let mut sub_idx = idx + 1;
+        while sub_idx < tokens.len() {
+            let tok = tokens[sub_idx].as_str();
+            if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                sub_idx += 2;
+            } else if tok.starts_with('-') {
+                sub_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if tokens.get(sub_idx).map(String::as_str) != Some("tag") {
+            continue;
+        }
+        let tail = &tokens[sub_idx + 1..];
+        let has_force = tail.iter().any(|w| {
+            w == "-f"
+                || w == "--force"
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains('f'))
+        });
+        let has_semver = tail.iter().any(|w| {
+            let clean = w
+                .strip_prefix('v')
+                .or_else(|| w.strip_prefix('V'))
+                .unwrap_or(w);
+            let parts: Vec<&str> = clean.split('.').collect();
+            parts.len() >= 3
+                && parts[0].chars().all(|c| c.is_ascii_digit())
+                && !parts[0].is_empty()
+                && parts[1].chars().all(|c| c.is_ascii_digit())
+                && !parts[1].is_empty()
+        });
+        if has_force && has_semver {
+            return true;
         }
     }
     false

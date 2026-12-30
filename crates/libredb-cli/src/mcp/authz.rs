@@ -146,13 +146,11 @@ impl McpServerState {
 
         // 1. Hard server pin (`--workspace-root`, `LIBREDB_MCP_WORKSPACE_ROOT`, or `--project`):
         //    Enforces a strict outer containment boundary on `canon` before considering nested roots.
-        if let Some(ref pin_root) = self.pinned_workspace_root {
+        if let Some(ref pin_root) = self.pinned_workspace_root.clone() {
             if let Some(err) = crate::security::check_mcp_workspace_containment(&canon, pin_root) {
                 return Err(err);
             }
-            if require_trusted_memory
-                && !crate::security::is_workspace_memory_trusted(self.global_db.as_deref(), pin_root)
-            {
+            if require_trusted_memory && !self.is_workspace_memory_trusted_cached(pin_root, None) {
                 let diag = crate::security::diagnose_untrusted_workspace_db(
                     self.global_db.as_deref(),
                     pin_root,
@@ -270,12 +268,7 @@ impl McpServerState {
                             d.display()
                         ));
                     }
-                    if require_trusted_memory
-                        && !crate::security::is_workspace_memory_trusted(
-                            self.global_db.as_deref(),
-                            d,
-                        )
-                    {
+                    if require_trusted_memory && !self.is_workspace_memory_trusted_cached(d, None) {
                         let diag = crate::security::diagnose_untrusted_workspace_db(
                             self.global_db.as_deref(),
                             d,
@@ -298,10 +291,7 @@ impl McpServerState {
             }
 
             if require_trusted_memory
-                && !crate::security::is_workspace_memory_trusted(
-                    self.global_db.as_deref(),
-                    &selected_root,
-                )
+                && !self.is_workspace_memory_trusted_cached(&selected_root, None)
             {
                 let diag = crate::security::diagnose_untrusted_workspace_db(
                     self.global_db.as_deref(),
@@ -313,8 +303,12 @@ impl McpServerState {
         }
 
         // 4. Optional administrator opt-out (`mcp:allow_untrusted_workspaces = true` in `customizations.ldb`):
-        if let Some(ref gdb) = self.global_db {
-            if crate::security::is_mcp_untrusted_workspaces_allowed(gdb) {
+        if self.global_db.is_some() {
+            if self
+                .global_db
+                .as_deref()
+                .is_some_and(crate::security::is_mcp_untrusted_workspaces_allowed)
+            {
                 let inferred_root = find_owning_repo_or_agents_ancestor(&canon)
                     .or_else(|| find_workspace_root(&canon))
                     .unwrap_or_else(|| canon.clone());
@@ -325,10 +319,10 @@ impl McpServerState {
                     ));
                 }
                 if require_trusted_memory
-                    && !crate::security::is_workspace_memory_trusted(Some(gdb), &inferred_root)
+                    && !self.is_workspace_memory_trusted_cached(&inferred_root, None)
                 {
                     let diag = crate::security::diagnose_untrusted_workspace_db(
-                        Some(gdb),
+                        self.global_db.as_deref(),
                         &inferred_root,
                     );
                     return Err(format!("LibreDB MCP access denied: {diag}"));
@@ -360,6 +354,21 @@ impl McpServerState {
         &mut self,
         raw_cwd_opt: Option<&str>,
         target_hint_opt: Option<&str>,
+        allow_symbol_only: bool,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        self.resolve_authorized_code_workspace_with_cid(
+            raw_cwd_opt,
+            target_hint_opt,
+            None,
+            allow_symbol_only,
+        )
+    }
+
+    pub(super) fn resolve_authorized_code_workspace_with_cid(
+        &mut self,
+        raw_cwd_opt: Option<&str>,
+        target_hint_opt: Option<&str>,
+        cid_opt: Option<&str>,
         allow_symbol_only: bool,
     ) -> Result<(PathBuf, PathBuf), String> {
         self.sync_global_db_or_purge()?;
@@ -405,6 +414,26 @@ impl McpServerState {
             let cr = self.client_workspace_roots[0].clone();
             let ws_root = self.authorize_mcp_workspace_path(&cr, false)?;
             return Ok((ws_root.clone(), ws_root));
+        }
+
+        // Fallback to verified conversation workspace (`active_verified_ws_by_cid`) or single
+        // active `host_session_roots` entry when `cwd` is omitted in multi-root IDEs or during
+        // `roots/list` refreshes (only when `global_db` is present and target is symbol-only or relative).
+        if self.global_db.is_some()
+            && (allow_symbol_only
+                || target_hint_opt.is_some_and(|h| Path::new(h.trim()).is_relative()))
+        {
+            if let Some(cid_ws) = cid_opt.and_then(|c| self.lookup_verified_cid_workspace(c)) {
+                if let Ok(ws_root) = self.authorize_mcp_workspace_path(&cid_ws, false) {
+                    return Ok((ws_root.clone(), ws_root));
+                }
+            }
+            if self.host_session_roots.len() == 1 {
+                let hr = self.host_session_roots[0].clone();
+                if let Ok(ws_root) = self.authorize_mcp_workspace_path(&hr, false) {
+                    return Ok((ws_root.clone(), ws_root));
+                }
+            }
         }
 
         if !allow_symbol_only {
@@ -497,14 +526,13 @@ impl McpServerState {
     }
 
     /// Enforces strict cognitive workspace boundary isolation between `expected_ws_root` (derived
-    /// from `cwd`) and a concrete `target_path` (`skeleton`, `fim`, `index`, or batch `files`):
-    /// if `target_path` resolves into a more specific nested workspace (either registered on the
-    /// server or owning its own `.agents` directory), fails closed instead of polluting or reading
-    /// across workspace brains.
-    pub(super) fn verify_target_belongs_to_workspace(
-        &mut self,
+    /// from `cwd`) and a concrete `target_path` (`skeleton`, `fim`, `index`, `grep`, or batch `files`)
+    /// in `O(depth + nested_children)` with ZERO database opens, ZERO `.seal_locks`, and ZERO DPAPI RPCs.
+    pub(super) fn verify_target_belongs_to_workspace_with_children(
         target_path: &Path,
         expected_ws_root: &Path,
+        expected_norm: &str,
+        nested_children_norm: &[(String, PathBuf)],
     ) -> Result<(), String> {
         let abs = if target_path.is_relative() {
             expected_ws_root.join(target_path)
@@ -519,7 +547,27 @@ impl McpServerState {
                 .parent()
                 .ok_or_else(|| "LibreDB MCP access denied: invalid target path".to_owned())?
         };
-        let expected_norm = crate::security::normalize_workspace_key(expected_ws_root);
+        let probe_norm = crate::security::normalize_workspace_key(probe_dir);
+        if probe_norm != expected_norm && !probe_norm.starts_with(&format!("{expected_norm}/")) {
+            return Err(format!(
+                "LibreDB MCP access denied: target '{}' resolves outside active workspace '{}'",
+                target_path.display(),
+                expected_ws_root.display()
+            ));
+        }
+
+        // Check registered nested child workspaces in O(nested_children) without re-running full trust checks.
+        for (child_norm, child_path) in nested_children_norm {
+            if probe_norm == *child_norm || probe_norm.starts_with(&format!("{child_norm}/")) {
+                return Err(format!(
+                    "LibreDB MCP workspace boundary violation: target '{}' belongs to nested workspace '{}', which is isolated from requested cwd workspace '{}'. Pass cwd='{}' to query or index that nested workspace directly.",
+                    target_path.display(),
+                    child_path.display(),
+                    expected_ws_root.display(),
+                    child_path.display()
+                ));
+            }
+        }
 
         let mut cur = Some(probe_dir);
         while let Some(d) = cur {
@@ -539,18 +587,26 @@ impl McpServerState {
             }
             cur = d.parent();
         }
-
-        let actual_ws = self.authorize_mcp_workspace_path(probe_dir, false)?;
-        if crate::security::normalize_workspace_key(&actual_ws) != expected_norm {
-            return Err(format!(
-                "LibreDB MCP workspace boundary violation: target '{}' belongs to nested workspace '{}', which is isolated from requested cwd workspace '{}'. Pass cwd='{}' to query or index that nested workspace directly.",
-                target_path.display(),
-                actual_ws.display(),
-                expected_ws_root.display(),
-                actual_ws.display()
-            ));
-        }
         Ok(())
+    }
+
+    pub(super) fn verify_target_belongs_to_workspace(
+        &mut self,
+        target_path: &Path,
+        expected_ws_root: &Path,
+    ) -> Result<(), String> {
+        let expected_norm = crate::security::normalize_workspace_key(expected_ws_root);
+        let nested_children_norm: Vec<(String, PathBuf)> = self
+            .collect_nested_child_workspaces(expected_ws_root)
+            .into_iter()
+            .map(|p| (crate::security::normalize_workspace_key(&p), p))
+            .collect();
+        Self::verify_target_belongs_to_workspace_with_children(
+            target_path,
+            expected_ws_root,
+            &expected_norm,
+            &nested_children_norm,
+        )
     }
 
     /// Acquires `WorkspaceTrustLockGuard` on the canonical owning workspace root (never swallowing
@@ -609,11 +665,13 @@ impl McpServerState {
                     canonical_brain_cache_key(&ws_root.join(".agents").join("memory.ldb"));
                 self.brains.remove(&cache_key);
                 self.clear_ram_sessions_for_cache_key(&cache_key);
+                self.invalidate_trust_cache_for_root(ws_root);
                 return Err(format!(
                     "Workspace mutation succeeded, but updating hmac-sha256:v4 trust seal for '{}' failed: {err}",
                     ws_root.display()
                 ));
             }
+            self.invalidate_trust_cache_for_root(ws_root);
         }
         Ok(())
     }
@@ -768,10 +826,7 @@ impl McpServerState {
                                         );
                                     }
                                 }
-                                if crate::security::is_workspace_memory_trusted(
-                                    self.global_db.as_deref(),
-                                    &auth_root,
-                                ) {
+                                if self.is_workspace_memory_trusted_cached(&auth_root, None) {
                                     if !is_explicit_memorize && !has_disk_memory {
                                         let eph_path =
                                             self.ephemeral_workspace_ldb_path(&auth_root)?;

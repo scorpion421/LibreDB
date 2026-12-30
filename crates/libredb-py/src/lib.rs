@@ -240,6 +240,7 @@ impl PyBrain {
                 decisions: decisions.unwrap_or_default(),
                 tasks: tasks.unwrap_or_default(),
                 snapshot,
+                ..Default::default()
             };
             let rep = execute_atomic_batch(&self.project_db, &spec).map_err(to_py_err)?;
             serde_json::to_string(&rep).map_err(to_py_err)

@@ -2752,3 +2752,201 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
         drop(state);
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn v260_warm_trust_cache_external_readonly_and_cid_fallback() {
+        use libredb_core::{LibreDb, NodeKind, WriteRequest};
+        use serde_json::json;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "libredb_v260_mcp_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let global_dir = tmp.join("global");
+        let global_path = global_dir.join("customizations.ldb");
+        let ws = tmp.join("main_ws");
+        let ext_dir = tmp.join("external_sdk");
+        fs::create_dir_all(&global_dir).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+
+        fs::write(
+            ws.join("src").join("a.rs"),
+            "pub fn target_needle_fn() {\n    let target_needle = 1;\n    let _ = target_needle;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src").join("b.rs"),
+            "pub fn other_fn() {\n    let target_needle = 2;\n    let _ = target_needle;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ext_dir.join("sdk.rs"),
+            "pub fn external_sdk_helper() -> u32 {\n    42\n}\n",
+        )
+        .unwrap();
+        fs::write(ext_dir.join(".env"), "API_KEY=secret_value_123\n").unwrap();
+
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            let pdb = LibreDb::open(ws.join(".agents").join("memory.ldb")).unwrap();
+            pdb.put(
+                WriteRequest::new(NodeKind::Fact, b"active_version = 2.6.0".to_vec())
+                    .with_key("active_version"),
+            )
+            .unwrap();
+            crate::security::seal_workspace_memory(&gdb, &pdb, &ws).unwrap();
+        }
+
+        let mut state = McpServerState::new(None, Some(&global_path)).unwrap();
+        let _ = handle_rpc_method(
+            "initialize",
+            &json!({
+                "workspaceFolders": [{
+                    "uri": format!("file:///{}", ws.to_string_lossy().replace('\\', "/")),
+                    "name": "main_ws"
+                }]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. Warm up index + trust cache, then verify multi-match grep executes 0 full trust checks!
+        let _ = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "index",
+                    "cwd": ws.to_string_lossy().to_string(),
+                    "cid": "cid-v260-cache",
+                    "target": "."
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        state.full_trust_checks_count = 0;
+        let grep_res = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "grep",
+                    "cwd": ws.to_string_lossy().to_string(),
+                    "cid": "cid-v260-cache",
+                    "target": "target_needle"
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert!(grep_res["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("target_needle_fn"));
+        assert_eq!(
+            state.full_trust_checks_count, 0,
+            "Warm-cached multi-match grep must perform ZERO full trust verifications"
+        );
+
+        // 2. Omitted-`cwd` fallback resolves via `active_verified_ws_by_cid`!
+        let loc_res = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "locate",
+                    "cid": "cid-v260-cache",
+                    "target": "target_needle_fn"
+                }
+            }),
+            &mut state,
+        )
+        .expect("Omitted cwd with verified cid must resolve cleanly");
+        assert!(loc_res["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("target_needle_fn"));
+
+        // 3. Neutral profile (flag unset) blocks external read-only inspection:
+        let ext_file = ext_dir.join("sdk.rs");
+        let denied_ext = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "skeleton",
+                    "cwd": ext_dir.to_string_lossy().to_string(),
+                    "target": ext_file.to_string_lossy().to_string()
+                }
+            }),
+            &mut state,
+        );
+        assert!(
+            denied_ext.is_err(),
+            "External read-only skeleton must be denied when mcp:allow_external_readonly is unset"
+        );
+
+        // 4. Enable `mcp:allow_external_readonly = true` (personal profile):
+        // allows read-only skeleton/fim/grep without creating `.agents/`, while STILL blocking `.env`!
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            gdb.put(
+                WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                    .with_key("mcp:allow_external_readonly"),
+            )
+            .unwrap();
+        }
+        let mut personal_state = McpServerState::new(None, Some(&global_path)).unwrap();
+        let skel_ok = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "skeleton",
+                    "cwd": ext_dir.to_string_lossy().to_string(),
+                    "target": ext_file.to_string_lossy().to_string()
+                }
+            }),
+            &mut personal_state,
+        )
+        .expect("Personal external read-only skeleton must succeed");
+        assert!(skel_ok["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("external_sdk_helper"));
+        assert!(
+            !ext_dir.join(".agents").exists(),
+            "External read-only inspection must NEVER create .agents/"
+        );
+
+        let env_denied = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "fim",
+                    "cwd": ext_dir.to_string_lossy().to_string(),
+                    "target": ext_dir.join(".env").to_string_lossy().to_string(),
+                    "line": 1
+                }
+            }),
+            &mut personal_state,
+        );
+        assert!(
+            env_denied.is_err(),
+            "External read-only mode must STILL strictly block .env files"
+        );
+
+        drop(personal_state);
+        drop(state);
+        let _ = fs::remove_dir_all(&tmp);
+    }

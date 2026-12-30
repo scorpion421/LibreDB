@@ -12,13 +12,13 @@ use libredb_cognitive::skeleton::{
     read_bounded_source_file, SKELETON_HASH_SEED, SKELETON_KEY_PREFIX,
 };
 use libredb_cognitive::{
-    create_subagent_handoff, execute_atomic_batch, extract_fim_slice, format_fim_batch_compact,
-    format_grep_report_compact, format_impact_batch_compact, format_impact_compact,
-    format_locate_compact, grep_workspace, locate_symbols, normalize_workspace_display_label,
-    query_symbol_impact, query_symbols_impact_batch, reconcile_tentative_edits,
-    sync_transcript_epoch, AtomicBatchSpec, CognitiveEngine, FileSkeleton, FimSliceRequest,
-    PulseRequest, ReflexEngine, ReflexRule, SessionState, WorkspaceGrepOptions,
-    MAX_BATCH_FIM_SLICES, MAX_BATCH_SYMBOL_QUERIES,
+    create_subagent_handoff, execute_atomic_batch, extract_fim_slice, extract_fim_slices_batch,
+    format_fim_batch_compact, format_grep_report_compact, format_impact_batch_compact,
+    format_impact_compact, format_locate_compact, grep_workspace, locate_symbols,
+    normalize_workspace_display_label, query_symbol_impact, query_symbols_impact_batch,
+    reconcile_tentative_edits, sync_transcript_epoch, AtomicBatchSpec, CognitiveEngine,
+    FileSkeleton, FimSliceBundle, FimSliceRequest, PulseRequest, ReflexEngine, ReflexRule,
+    SessionState, WorkspaceGrepOptions, MAX_BATCH_FIM_SLICES, MAX_BATCH_SYMBOL_QUERIES,
 };
 use libredb_core::crc::hash_key;
 use libredb_core::{LibreDb, LibreDbError, NodeKind, PreparedWrite, WriteRequest};
@@ -220,6 +220,696 @@ fn execute_skeleton_with_zero_repeat(
     Ok(out_blocks.join("\n"))
 }
 
+fn is_forbidden_external_readonly_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return true;
+    }
+    let canon =
+        crate::security::canonicalize_with_missing_tail(path).unwrap_or_else(|| path.to_path_buf());
+    if canon.parent().is_none() {
+        return true;
+    }
+    let norm = crate::security::normalize_workspace_key(&canon);
+    if norm.is_empty() || norm == "/" {
+        return true;
+    }
+    let home_norm = crate::security::normalize_workspace_key(&crate::hooks::user_home_dir());
+    let low = norm.to_ascii_lowercase();
+    let home_low = home_norm.to_ascii_lowercase();
+    if low == home_low
+        || low == format!("{home_low}/.gemini")
+        || low.starts_with(&format!("{home_low}/.gemini/libredb"))
+        || low.starts_with(&format!("{home_low}/.gemini/config"))
+        || low.starts_with(&format!("{home_low}/.gemini/database"))
+    {
+        return true;
+    }
+    low == "/etc"
+        || low.starts_with("/etc/")
+        || low == "/proc"
+        || low.starts_with("/proc/")
+        || low == "/sys"
+        || low.starts_with("/sys/")
+        || low == "/dev"
+        || low.starts_with("/dev/")
+        || low == "/run"
+        || low.starts_with("/run/")
+        || low.contains(":/windows/system32/config")
+}
+
+/// Strictly read-only external code inspection (`skeleton`, `fim`, `grep`) enabled ONLY when
+/// unpinned and `mcp:allow_external_readonly = true` (set on `--profile personal`).
+/// Never opens or creates `.agents/memory.ldb` and always enforces `check_mcp_read_path_policy`.
+fn try_external_readonly_code_action(
+    action: &str,
+    args: &Value,
+    state: &McpServerState,
+    raw_cwd_arg: Option<&str>,
+    target_opt: Option<&str>,
+    files_arr: &[String],
+    slices_arr: &[FimSliceRequest],
+    sym: Option<&str>,
+    line: Option<usize>,
+    pad: usize,
+    want_json: bool,
+) -> Option<Result<String, Box<dyn std::error::Error>>> {
+    if !matches!(action, "skeleton" | "fim" | "grep") || state.pinned_workspace_root.is_some() {
+        return None;
+    }
+    if !state
+        .global_db
+        .as_deref()
+        .is_some_and(crate::security::is_mcp_external_readonly_allowed)
+    {
+        return None;
+    }
+    let protected = state.custom_protected_paths(None);
+    let base_dir_opt: Option<PathBuf> = raw_cwd_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let resolve_ext = |raw_p: &str| -> Result<PathBuf, String> {
+        let p = Path::new(raw_p.trim());
+        let joined = if p.is_relative() {
+            let Some(ref base) = base_dir_opt else {
+                return Err(
+                    "External read-only MCP access requires an absolute path or explicit 'cwd'"
+                        .to_owned(),
+                );
+            };
+            base.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        let canon = crate::security::canonicalize_with_missing_tail(&joined).unwrap_or(joined);
+        if is_forbidden_external_readonly_path(&canon) {
+            return Err(format!(
+                "LibreDB MCP access denied for restricted system/control-plane path: {}",
+                p.display()
+            ));
+        }
+        if let Some(err) = crate::security::check_mcp_read_path_policy(&canon, &protected) {
+            return Err(err);
+        }
+        Ok(canon)
+    };
+
+    match action {
+        "skeleton" => {
+            let mut paths = Vec::new();
+            if let Some(t) = target_opt.filter(|s| !s.trim().is_empty()) {
+                match resolve_ext(t) {
+                    Ok(p) => paths.push(p),
+                    Err(e) => return Some(Err(e.into())),
+                }
+            }
+            for f in files_arr {
+                match resolve_ext(f) {
+                    Ok(p) => {
+                        if !paths.contains(&p) {
+                            paths.push(p);
+                        }
+                    }
+                    Err(e) => return Some(Err(e.into())),
+                }
+            }
+            if paths.is_empty() {
+                return None;
+            }
+            let mut blocks = Vec::with_capacity(paths.len());
+            for rp in &paths {
+                let raw_bytes = match read_bounded_source_file(rp) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                let label = normalize_workspace_display_label(base_dir_opt.as_deref(), rp);
+                let skel = FileSkeleton::extract_from_bytes(label, &raw_bytes);
+                blocks.push(skel.render_compact(sym, sym.is_some()));
+            }
+            Some(Ok(blocks.join("\n")))
+        }
+        "fim" => {
+            let mut reqs: Vec<FimSliceRequest> = Vec::new();
+            if !slices_arr.is_empty() {
+                reqs.extend_from_slice(slices_arr);
+            } else if let Some(t) = target_opt.filter(|s| !s.trim().is_empty()) {
+                reqs.push(FimSliceRequest {
+                    target: t.to_owned(),
+                    symbol: sym.map(ToOwned::to_owned),
+                    line,
+                    pad,
+                });
+            } else {
+                return None;
+            }
+            if reqs.len() > MAX_BATCH_FIM_SLICES {
+                return Some(Err(format!(
+                    "Requested FIM slice batch ({}) exceeds maximum allowed ({MAX_BATCH_FIM_SLICES})",
+                    reqs.len()
+                )
+                .into()));
+            }
+            let mut bundles: Vec<FimSliceBundle> = Vec::with_capacity(reqs.len());
+            for mut req in reqs {
+                if req.line.is_none() && req.symbol.is_none() {
+                    let (stripped, ln_opt) = crate::split_path_and_line_suffix(&req.target);
+                    if let Some(ln) = ln_opt {
+                        if !Path::new(&req.target).exists() {
+                            req.target = stripped.to_owned();
+                            req.line = Some(ln);
+                        }
+                    }
+                }
+                let rp = match resolve_ext(&req.target) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                let raw_bytes = match read_bounded_source_file(&rp) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                let text = String::from_utf8_lossy(&raw_bytes);
+                let lines: Vec<&str> = text.lines().collect();
+                let total_lines = lines.len();
+                let label = normalize_workspace_display_label(base_dir_opt.as_deref(), &rp);
+                let skel = FileSkeleton::extract_from_bytes(label.clone(), &raw_bytes);
+                let (win_start, win_end, matched_sym) = if let Some(ref sym_q) = req.symbol {
+                    let q_low = sym_q.to_lowercase();
+                    let Some(found) = skel
+                        .symbols
+                        .iter()
+                        .find(|s| {
+                            s.qualified_name().to_lowercase() == q_low
+                                || s.name.to_lowercase() == q_low
+                        })
+                        .or_else(|| {
+                            skel.symbols.iter().find(|s| {
+                                s.qualified_name().to_lowercase().contains(&q_low)
+                                    || s.name.to_lowercase().contains(&q_low)
+                            })
+                        })
+                    else {
+                        return Some(Err(format!(
+                            "Symbol '{sym_q}' not found in external file '{}'",
+                            rp.display()
+                        )
+                        .into()));
+                    };
+                    (
+                        found.start_line.saturating_sub(req.pad).max(1),
+                        (found.end_line + req.pad).min(total_lines.max(1)),
+                        Some(found.qualified_name()),
+                    )
+                } else if let Some(ln) = req.line {
+                    let c = ln.clamp(1, total_lines.max(1));
+                    (
+                        c.saturating_sub(req.pad).max(1),
+                        (c + req.pad).min(total_lines.max(1)),
+                        None,
+                    )
+                } else {
+                    (1, total_lines.min(50).max(1), None)
+                };
+                let mut numbered = String::new();
+                if total_lines > 0 && win_start <= win_end {
+                    for ln in win_start..=win_end {
+                        numbered.push_str(&format!("{ln:>5}: {}\n", lines[ln - 1]));
+                    }
+                }
+                bundles.push(FimSliceBundle {
+                    file_label: label,
+                    target_symbol: matched_sym,
+                    window_start_line: win_start,
+                    window_end_line: win_end,
+                    total_file_lines: total_lines,
+                    slice_text: numbered,
+                    callers: Vec::new(),
+                    related_tests: Vec::new(),
+                    implementors: Vec::new(),
+                    governing_decisions: Vec::new(),
+                    known_pitfalls: Vec::new(),
+                });
+            }
+            let rendered = if want_json {
+                if bundles.len() == 1 {
+                    match serde_json::to_string_pretty(&bundles[0]) {
+                        Ok(s) => s,
+                        Err(e) => return Some(Err(e.into())),
+                    }
+                } else {
+                    match serde_json::to_string_pretty(&bundles) {
+                        Ok(s) => s,
+                        Err(e) => return Some(Err(e.into())),
+                    }
+                }
+            } else {
+                format_fim_batch_compact(&bundles)
+            };
+            Some(Ok(rendered))
+        }
+        "grep" => {
+            let root_raw = base_dir_opt
+                .as_deref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| {
+                    args.get("subpath")
+                        .and_then(Value::as_str)
+                        .or_else(|| files_arr.first().map(String::as_str))
+                        .map(ToOwned::to_owned)
+                })?;
+            let ext_root = match resolve_ext(&root_raw) {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e.into())),
+            };
+            if !ext_root.is_dir() {
+                return None;
+            }
+            let pattern = target_opt.or(sym)?;
+            let ext_list: Vec<String> = args
+                .get("extensions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opts = WorkspaceGrepOptions {
+                fixed_strings: args.get("fixed_strings").and_then(Value::as_bool).unwrap_or(false),
+                ignore_case: args.get("ignore_case").and_then(Value::as_bool).unwrap_or(false),
+                word_boundary: args.get("word_boundary").and_then(Value::as_bool).unwrap_or(false),
+                max_matches: args.get("max_matches").and_then(Value::as_u64).unwrap_or(80) as usize,
+                context_lines: args.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
+                extensions: ext_list,
+                include_symbols: false,
+            };
+            let mut report = match grep_workspace(&ext_root, None, pattern, None, &opts) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e.into())),
+            };
+            let prev_len = report.matches.len();
+            report.matches.retain(|m| {
+                let rp = ext_root.join(&m.file_path);
+                !is_forbidden_external_readonly_path(&rp)
+                    && crate::security::check_mcp_read_path_policy(&rp, &protected).is_none()
+            });
+            if report.matches.len() != prev_len {
+                let uniq: std::collections::HashSet<&str> =
+                    report.matches.iter().map(|m| m.file_path.as_str()).collect();
+                report.files_matched = uniq.len();
+                report.total_matches = report.matches.len();
+            }
+            let rendered = if want_json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e.into())),
+                }
+            } else {
+                format_grep_report_compact(&report)
+            };
+            Some(Ok(rendered))
+        }
+        _ => None,
+    }
+}
+
+/// Releases `shared_state` around heavy disk/git operations (`grep`, `diff`, `index`) so
+/// concurrent IPC lifecycle hooks (`PreToolUse`, `PreInvocation`) never stall waiting for the
+/// outer `McpServerState` mutex. Returns `None` to fall back to regular locked `dispatch_tool`.
+pub(super) fn try_dispatch_heavy_tool_unlocked(
+    name: &str,
+    args: &Value,
+    shared_state: &parking_lot::Mutex<McpServerState>,
+) -> Option<Result<String, Box<dyn std::error::Error>>> {
+    if name != "libredb_code" {
+        return None;
+    }
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+    if !matches!(action, "grep" | "diff" | "index") {
+        return None;
+    }
+
+    let raw_cwd_arg = args.get("cwd").and_then(Value::as_str);
+    let target_opt = args.get("target").and_then(Value::as_str);
+    let cid_arg = args.get("cid").and_then(Value::as_str);
+    let files_arr: Vec<String> = args
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let sym = args.get("symbol").and_then(Value::as_str);
+    let want_json = args
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| f.eq_ignore_ascii_case("json"));
+    let first_file_hint = if action == "grep" {
+        args.get("subpath")
+            .and_then(Value::as_str)
+            .or_else(|| files_arr.first().map(String::as_str))
+    } else {
+        target_opt.or_else(|| files_arr.first().map(String::as_str))
+    };
+
+    // Short critical section: authorize workspace, clone `Arc<LibreDb>`, and collect boundary metadata.
+    let (
+        ws_root,
+        containment_root,
+        proj_db,
+        global_db_opt,
+        protected_paths,
+        nested_children,
+        ws_root_str,
+    ) = {
+        let mut st = shared_state.lock();
+        let allow_ws_infer = matches!(action, "grep" | "diff");
+        let Ok((ws_root, containment_root)) = st.resolve_authorized_code_workspace_with_cid(
+            raw_cwd_arg,
+            first_file_hint,
+            cid_arg,
+            allow_ws_infer,
+        ) else {
+            return None;
+        };
+        let ws_root_str = ws_root.to_string_lossy().into_owned();
+        let proj_db = match st.resolve_brain_mut(Some(&ws_root_str), cid_arg, false) {
+            Ok(brain) => Arc::clone(brain.project_db()),
+            Err(_) => return None,
+        };
+        if st.is_quarantined_db(&proj_db) {
+            return None;
+        }
+        if let Some(cid) = cid_arg {
+            if proj_db
+                .path()
+                .is_some_and(|p| p.ends_with(Path::new(".agents").join("memory.ldb")))
+            {
+                st.record_verified_cid_workspace(cid, &ws_root);
+            }
+        }
+        let protected_paths = st.custom_protected_paths(Some(&proj_db));
+        let nested_children = st.collect_nested_child_workspaces(&ws_root);
+        let global_db_opt = st.global_db.clone();
+        (
+            ws_root,
+            containment_root,
+            proj_db,
+            global_db_opt,
+            protected_paths,
+            nested_children,
+            ws_root_str,
+        )
+    };
+    // `shared_state` lock is NOW RELEASED for the entire heavy I/O / Git / indexing execution!
+
+    let expected_norm = crate::security::normalize_workspace_key(&ws_root);
+    let nested_children_norm: Vec<(String, PathBuf)> = nested_children
+        .iter()
+        .map(|p| (crate::security::normalize_workspace_key(p), p.clone()))
+        .collect();
+    let resolve_rel = |raw_p: &str| -> PathBuf {
+        let tp = Path::new(raw_p);
+        if tp.is_relative() {
+            containment_root.join(tp)
+        } else {
+            tp.to_path_buf()
+        }
+    };
+    let check_target_access = |p: &Path| -> Result<(), String> {
+        if let Some(err) = crate::security::check_mcp_read_path_policy(p, &protected_paths) {
+            return Err(err);
+        }
+        if let Some(err) = crate::security::check_mcp_workspace_containment(p, &containment_root) {
+            return Err(err);
+        }
+        if let Some(err) = crate::security::check_mcp_workspace_containment(p, &ws_root) {
+            return Err(err);
+        }
+        Ok(())
+    };
+
+    match action {
+        "grep" => {
+            if let Err(e) = check_target_access(&ws_root) {
+                return Some(Err(e.into()));
+            }
+            let Some(pattern) = target_opt.or(sym) else {
+                return Some(Err("Missing 'target' search pattern for action='grep'".into()));
+            };
+            let sub_rp = if let Some(sub) = args
+                .get("subpath")
+                .and_then(Value::as_str)
+                .or_else(|| files_arr.first().map(String::as_str))
+            {
+                let rp = resolve_rel(sub);
+                if let Err(e) = check_target_access(&rp) {
+                    return Some(Err(e.into()));
+                }
+                if let Err(e) = McpServerState::verify_target_belongs_to_workspace_with_children(
+                    &rp,
+                    &ws_root,
+                    &expected_norm,
+                    &nested_children_norm,
+                ) {
+                    return Some(Err(e.into()));
+                }
+                Some(rp)
+            } else {
+                None
+            };
+            let ext_list: Vec<String> = args
+                .get("extensions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opts = WorkspaceGrepOptions {
+                fixed_strings: args.get("fixed_strings").and_then(Value::as_bool).unwrap_or(false),
+                ignore_case: args.get("ignore_case").and_then(Value::as_bool).unwrap_or(false),
+                word_boundary: args.get("word_boundary").and_then(Value::as_bool).unwrap_or(false),
+                max_matches: args.get("max_matches").and_then(Value::as_u64).unwrap_or(80) as usize,
+                context_lines: args.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
+                extensions: ext_list,
+                include_symbols: true,
+            };
+            let mut report = match grep_workspace(&ws_root, sub_rp.as_deref(), pattern, Some(&proj_db), &opts) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e.into())),
+            };
+            let prev_len = report.matches.len();
+            report.matches.retain(|m| {
+                let rp = resolve_rel(&m.file_path);
+                check_target_access(&rp).is_ok()
+                    && McpServerState::verify_target_belongs_to_workspace_with_children(
+                        &rp,
+                        &ws_root,
+                        &expected_norm,
+                        &nested_children_norm,
+                    )
+                    .is_ok()
+            });
+            if report.matches.len() != prev_len {
+                let uniq: std::collections::HashSet<&str> =
+                    report.matches.iter().map(|m| m.file_path.as_str()).collect();
+                report.files_matched = uniq.len();
+                report.total_matches = report.matches.len();
+            }
+            let rendered = if want_json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e.into())),
+                }
+            } else {
+                format_grep_report_compact(&report)
+            };
+            let emitted_tok = ((rendered.len() + 3) / 4) as u64;
+            let baseline_tok = ((report.files_matched.max(1) * 320)
+                .max(report.files_searched * 18)) as u64;
+            record_workspace_event(
+                &ws_root,
+                TelemetryEvent::Impact {
+                    baseline_tokens: baseline_tok.max(emitted_tok),
+                    emitted_tokens: emitted_tok,
+                },
+            );
+            Some(Ok(rendered))
+        }
+        "diff" => {
+            if let Err(e) = check_target_access(&ws_root) {
+                return Some(Err(e.into()));
+            }
+            if !crate::security::is_safe_auto_git_dir(global_db_opt.as_deref(), &ws_root) {
+                return Some(Err(
+                    "LibreDB MCP access denied: workspace is not a trusted Git directory for action='diff'"
+                        .into(),
+                ));
+            }
+            let mut raw_subs: Vec<String> = Vec::new();
+            if let Some(sub) = args
+                .get("subpath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                raw_subs.push(sub.trim().to_owned());
+            }
+            for f in &files_arr {
+                if !f.trim().is_empty() {
+                    raw_subs.push(f.trim().to_owned());
+                }
+            }
+            if raw_subs.is_empty() {
+                if let Some(t) = target_opt.filter(|s| !s.trim().is_empty()) {
+                    raw_subs.push(t.trim().to_owned());
+                }
+            }
+            let canon_ws = crate::security::canonicalize_with_missing_tail(&ws_root)
+                .unwrap_or_else(|| ws_root.clone());
+            let mut validated_subs: Vec<String> = Vec::new();
+            for raw_sub in &raw_subs {
+                let rp = resolve_rel(raw_sub);
+                if let Err(e) = check_target_access(&rp) {
+                    return Some(Err(e.into()));
+                }
+                if let Err(e) = McpServerState::verify_target_belongs_to_workspace_with_children(
+                    &rp,
+                    &ws_root,
+                    &expected_norm,
+                    &nested_children_norm,
+                ) {
+                    return Some(Err(e.into()));
+                }
+                let canon_rp = crate::security::canonicalize_with_missing_tail(&rp)
+                    .unwrap_or_else(|| rp.clone());
+                let rel = match canon_rp
+                    .strip_prefix(&canon_ws)
+                    .or_else(|_| rp.strip_prefix(&ws_root))
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return Some(Err(format!(
+                            "LibreDB MCP access denied: diff subpath '{raw_sub}' escapes workspace"
+                        )
+                        .into()));
+                    }
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !rel_str.is_empty() && !validated_subs.iter().any(|x| x == &rel_str) {
+                    validated_subs.push(rel_str);
+                }
+            }
+            let max_lines = args
+                .get("max_lines")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(crate::output_fold::DEFAULT_DIFF_MAX_LINES);
+            let context_lines = args
+                .get("context")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(1);
+            let opts = crate::output_fold::CompactDiffOptions {
+                staged: args.get("staged").and_then(Value::as_bool).unwrap_or(false),
+                git_ref: args.get("git_ref").and_then(Value::as_str).map(ToOwned::to_owned),
+                subpaths: validated_subs,
+                max_lines,
+                context_lines,
+                include_symbols: true,
+            };
+            let report = match crate::output_fold::compute_compact_git_diff(
+                &ws_root,
+                &opts,
+                &protected_paths,
+            ) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e.into())),
+            };
+            let rendered = if want_json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Err(e.into())),
+                }
+            } else {
+                crate::output_fold::format_diff_report_compact(&report, opts.max_lines)
+            };
+            let emitted_tok = ((rendered.len() + 3) / 4) as u64;
+            let baseline_tok = ((report.raw_diff_bytes.saturating_add(3)) / 4) as u64;
+            record_workspace_event(
+                &ws_root,
+                TelemetryEvent::OutputFold {
+                    baseline_tokens: baseline_tok.max(emitted_tok),
+                    emitted_tokens: emitted_tok,
+                },
+            );
+            Some(Ok(rendered))
+        }
+        "index" => {
+            let Some(target) = target_opt else {
+                return Some(Err("Missing target".into()));
+            };
+            let resolved_target = resolve_rel(target);
+            if let Err(e) = check_target_access(&resolved_target) {
+                return Some(Err(e.into()));
+            }
+            if let Err(e) = McpServerState::verify_target_belongs_to_workspace_with_children(
+                &resolved_target,
+                &ws_root,
+                &expected_norm,
+                &nested_children_norm,
+            ) {
+                return Some(Err(e.into()));
+            }
+            let lock_root = super::authz::resolve_canonical_workspace_lock_root(&proj_db, &ws_root);
+            let _idx_lock = match global_db_opt
+                .as_deref()
+                .filter(|_| !crate::security::is_private_brain_workspace(&lock_root))
+            {
+                Some(gdb) => match crate::security::WorkspaceTrustLockGuard::acquire(gdb, &lock_root)
+                {
+                    Ok(g) => Some(g),
+                    Err(e) => return Some(Err(e.into())),
+                },
+                None => None,
+            };
+            let rep = match libredb_cognitive::index_workspace_with_exclusions(
+                &proj_db,
+                &resolved_target,
+                false,
+                &nested_children,
+            ) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e.into())),
+            };
+            if !rep.fast_path_hit
+                || proj_db
+                    .get_by_key(NodeKind::Generic, "sys::index_snapshot")
+                    .is_err()
+            {
+                if let Ok(mut cog) = CognitiveEngine::open_db(Arc::clone(&proj_db)) {
+                    let _ = cog.save_index_snapshot();
+                }
+            }
+            drop(_idx_lock);
+            {
+                let mut st = shared_state.lock();
+                if let Ok(brain) = st.resolve_brain_mut(Some(&ws_root_str), cid_arg, false) {
+                    let _ = brain.refresh_if_needed();
+                }
+            }
+            Some(serde_json::to_string_pretty(&rep).map_err(|e| e.into()))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn dispatch_tool(
     name: &str,
     args: &Value,
@@ -270,15 +960,31 @@ pub(super) fn dispatch_tool(
             }
 
             let resp = brain.pulse(&req)?;
+            let pulse_ws_dir = req.workspace_dir.clone();
+            let proj_is_real_ws = !is_quarantined
+                && brain
+                    .project_db()
+                    .path()
+                    .is_some_and(|p| p.ends_with(Path::new(".agents").join("memory.ldb")));
+            if proj_is_real_ws {
+                if let (Some(cid), Some(ref ws)) = (cid_arg, &pulse_ws_dir) {
+                    state.record_verified_cid_workspace(cid, ws);
+                }
+            }
             let formatted = resp.format_compact();
             let emitted_tok = ((formatted.len() + 3) / 4) as u64;
-            let baseline_tok = emitted_tok
-                .saturating_add(resp.tokens_saved_by_delta as u64)
+            let baseline_tok = (resp.candidate_pool_tokens as u64)
+                .max(emitted_tok.saturating_add(resp.tokens_saved_by_delta as u64))
                 .max((resp.tokens_emitted + resp.tokens_saved_by_delta) as u64);
-            record_event(TelemetryEvent::Pulse {
+            let evt = TelemetryEvent::Pulse {
                 baseline_tokens: baseline_tok,
                 emitted_tokens: emitted_tok,
-            });
+            };
+            if let Some(ref ws) = pulse_ws_dir {
+                record_workspace_event(ws, evt);
+            } else {
+                record_event(evt);
+            }
             Ok(formatted)
         }
         "libredb_code" => {
@@ -769,11 +1475,32 @@ pub(super) fn dispatch_tool(
                 || (action == "fim"
                     && first_file_hint.is_none()
                     && (sym.is_some() || !symbols_arr.is_empty()));
-            let (ws_root, containment_root) = state.resolve_authorized_code_workspace(
+            let (ws_root, containment_root) = match state.resolve_authorized_code_workspace_with_cid(
                 raw_cwd_arg,
                 first_file_hint,
+                cid_arg,
                 allow_ws_infer,
-            )?;
+            ) {
+                Ok(pair) => pair,
+                Err(auth_err) => {
+                    if let Some(ext_res) = try_external_readonly_code_action(
+                        action,
+                        args,
+                        state,
+                        raw_cwd_arg,
+                        target_opt,
+                        &files_arr,
+                        &slices_arr,
+                        sym,
+                        line,
+                        pad,
+                        want_json,
+                    ) {
+                        return ext_res;
+                    }
+                    return Err(auth_err.into());
+                }
+            };
             let ws_root_str = ws_root.to_string_lossy().into_owned();
             let proj_db = {
                 let brain = state.resolve_brain_mut(Some(&ws_root_str), cid_arg, false)?;
@@ -786,6 +1513,20 @@ pub(super) fn dispatch_tool(
                 )
                 .into());
             }
+            if let Some(cid) = cid_arg {
+                if proj_db
+                    .path()
+                    .is_some_and(|p| p.ends_with(Path::new(".agents").join("memory.ldb")))
+                {
+                    state.record_verified_cid_workspace(cid, &ws_root);
+                }
+            }
+            let expected_ws_norm = crate::security::normalize_workspace_key(&ws_root);
+            let nested_children_norm: Vec<(String, PathBuf)> = state
+                .collect_nested_child_workspaces(&ws_root)
+                .into_iter()
+                .map(|p| (crate::security::normalize_workspace_key(&p), p))
+                .collect();
             let protected_paths = state.custom_protected_paths(Some(&proj_db));
             let resolve_rel = |raw_p: &str| -> PathBuf {
                 let tp = Path::new(raw_p);
@@ -866,7 +1607,12 @@ pub(super) fn dispatch_tool(
                     }
                     for rp in &requested_paths {
                         check_target_access(rp)?;
-                        state.verify_target_belongs_to_workspace(rp, &ws_root)?;
+                        McpServerState::verify_target_belongs_to_workspace_with_children(
+                            rp,
+                            &ws_root,
+                            &expected_ws_norm,
+                            &nested_children_norm,
+                        )?;
                     }
                     execute_skeleton_with_zero_repeat(
                         state,
@@ -1095,26 +1841,22 @@ pub(super) fn dispatch_tool(
                         resolved_explicit = manual_resolved;
                     }
 
-                    let mut bundles = Vec::with_capacity(resolved_explicit.len());
+                    let batch_reqs: Vec<(PathBuf, Option<String>, Option<usize>, usize)> =
+                        resolved_explicit
+                            .iter()
+                            .map(|(rp, req)| (rp.clone(), req.symbol.clone(), req.line, req.pad))
+                            .collect();
+                    let bundles = extract_fim_slices_batch(&proj_db, &batch_reqs)?;
                     let mut unique_files: std::collections::HashSet<PathBuf> =
                         std::collections::HashSet::new();
                     let mut raw_file_tok_sum = 0u64;
-
-                    for (rp, req) in &resolved_explicit {
-                        let bundle = extract_fim_slice(
-                            &proj_db,
-                            rp,
-                            req.symbol.as_deref(),
-                            req.line,
-                            req.pad,
-                        )?;
+                    for (rp, _) in &resolved_explicit {
                         if unique_files.insert(rp.clone()) {
                             let file_tok = std::fs::metadata(rp)
                                 .map(|m| (m.len().saturating_add(3)) / 4)
                                 .unwrap_or(0);
                             raw_file_tok_sum = raw_file_tok_sum.saturating_add(file_tok);
                         }
-                        bundles.push(bundle);
                     }
 
                     let rendered = if want_json {
@@ -1198,7 +1940,13 @@ pub(super) fn dispatch_tool(
                     report.matches.retain(|m| {
                         let rp = resolve_rel(&m.file_path);
                         check_target_access(&rp).is_ok()
-                            && state.verify_target_belongs_to_workspace(&rp, &ws_root).is_ok()
+                            && McpServerState::verify_target_belongs_to_workspace_with_children(
+                                &rp,
+                                &ws_root,
+                                &expected_ws_norm,
+                                &nested_children_norm,
+                            )
+                            .is_ok()
                     });
                     if report.matches.len() != prev_len {
                         let uniq: std::collections::HashSet<&str> = report
@@ -1383,14 +2131,35 @@ pub(super) fn dispatch_tool(
             if let Some(snap) = args.get("snapshot").and_then(Value::as_str) {
                 spec.snapshot = Some(snap.to_owned());
             }
+            if let Some(df) = args.get("deprecate_facts").and_then(Value::as_array) {
+                for item in df {
+                    if let Some(k) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        spec.deprecate_facts.push(k.to_owned());
+                    }
+                }
+            }
+            if let Some(ct) = args.get("close_tasks").and_then(Value::as_array) {
+                for item in ct {
+                    if let Some(k) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        spec.close_tasks.push(k.to_owned());
+                    }
+                }
+            }
             if !spec.facts.is_empty()
                 || !spec.decisions.is_empty()
                 || !spec.tasks.is_empty()
                 || spec.snapshot.is_some()
+                || !spec.deprecate_facts.is_empty()
+                || !spec.close_tasks.is_empty()
             {
                 let rep = execute_atomic_batch(&proj_db, &spec)?;
+                let dep_part = if rep.deprecated_count > 0 {
+                    format!(", {} deprecated", rep.deprecated_count)
+                } else {
+                    String::new()
+                };
                 outputs.push(format!(
-                    "Committed {} capsules ({} governance edges)",
+                    "Committed {} capsules ({} governance edges{dep_part})",
                     rep.nodes_committed, rep.governance_edges_wired
                 ));
             }
@@ -1509,6 +2278,9 @@ pub(super) fn dispatch_tool(
                 state.seal_project_db_if_authorized(ws_root_to_seal.as_deref(), &proj_db);
             drop(ws_write_lock);
             seal_res?;
+            if let (Some(cid), Some(ref ws)) = (cid_arg, &ws_root_to_seal) {
+                state.record_verified_cid_workspace(cid, ws);
+            }
             let brain = state.resolve_brain_mut(cwd_hint, cid_arg, false)?;
             brain.refresh_if_needed()?;
             if outputs.is_empty() {
@@ -1665,6 +2437,9 @@ pub(super) fn dispatch_tool(
                 state.seal_project_db_if_authorized(ws_root_to_seal.as_deref(), &proj_db);
             drop(ws_write_lock);
             seal_res?;
+            if let (Some(cid), Some(ref ws)) = (cid_arg, &ws_root_to_seal) {
+                state.record_verified_cid_workspace(cid, ws);
+            }
             let brain = state.resolve_brain_mut(cwd_hint, cid_arg, false)?;
             brain.refresh_if_needed()?;
             Ok(block)

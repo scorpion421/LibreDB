@@ -31,7 +31,26 @@ use std::sync::Arc;
 
 pub(super) const MAX_CACHED_BRAINS: usize = 16;
 pub(super) const MAX_RAM_SESSIONS: usize = 64;
+pub(super) const MAX_TRUST_CACHE_ENTRIES: usize = 64;
+pub(super) const MAX_CID_WS_ENTRIES: usize = 128;
 pub(super) const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedWorkspaceTrust {
+    pub proj_cog_fp: u64,
+    pub global_commit_seq: u64,
+    pub git_index_sig: Option<(u128, u64)>,
+    pub trusted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreInvocationFastEntry {
+    pub ws_norm: String,
+    pub epoch: u32,
+    pub last_file_len: u64,
+    pub epoch_start_byte_offset: u64,
+    pub pre_compact_hint_epoch: u32,
+}
 
 pub struct McpServerState {
     pub(super) default_project_path: PathBuf,
@@ -72,12 +91,28 @@ pub struct McpServerState {
     /// Exclusive kernel file lock on `<ephemeral_dir>/.owner.lock` held for the lifetime of this
     /// server so crashed (`SIGKILL`) directories can be reaped without touching active sessions.
     pub(super) ephemeral_lock: Option<libredb_core::OsFileBackend>,
+    /// Memoized `hmac-sha256:v4` workspace trust verdicts keyed by normalized workspace root.
+    /// Automatically invalidated whenever `global_db.commit_seq()`, `proj_db.cognitive_metadata_fingerprint()`,
+    /// or `.git/index` `(mtime_ns, len)` changes.
+    pub(super) trust_cache: HashMap<String, CachedWorkspaceTrust>,
+    /// Dynamically bound verified workspace root per active conversation ID (`cid -> ws_root`),
+    /// updated ONLY by authorized `TRUSTED_LOCAL_DB` MCP calls or verified `PreToolUse` edits.
+    pub(crate) active_verified_ws_by_cid: HashMap<String, PathBuf>,
+    /// Per-conversation in-RAM `PreInvocation` fast-path state (`cid -> entry`) eliminating
+    /// disk reads and `fsync`s on mid-turn `invocationNum > 0` hook steps.
+    pub(crate) pre_inv_fast_cache: HashMap<String, PreInvocationFastEntry>,
+    /// Counter of full cryptographic trust checks executed (used by warm-cache unit tests).
+    #[cfg(test)]
+    pub(crate) full_trust_checks_count: usize,
 }
 
 impl Drop for McpServerState {
     fn drop(&mut self) {
         self.brains.clear();
         self.ram_session_fallback.clear();
+        self.trust_cache.clear();
+        self.active_verified_ws_by_cid.clear();
+        self.pre_inv_fast_cache.clear();
         if let Some(lock_backend) = self.ephemeral_lock.take() {
             let _ = lock_backend.unlock_exclusive();
             drop(lock_backend);
@@ -231,6 +266,11 @@ impl McpServerState {
             ram_session_fallback: HashMap::new(),
             ephemeral_dir: None,
             ephemeral_lock: None,
+            trust_cache: HashMap::new(),
+            active_verified_ws_by_cid: HashMap::new(),
+            pre_inv_fast_cache: HashMap::new(),
+            #[cfg(test)]
+            full_trust_checks_count: 0,
         })
     }
 
@@ -260,6 +300,151 @@ impl McpServerState {
 
     pub(super) fn clear_ram_sessions_for_cache_key(&mut self, brain_key: &str) {
         self.ram_session_fallback.retain(|(bk, _), _| bk != brain_key);
+    }
+
+    pub(crate) fn invalidate_trust_cache_for_root(&mut self, ws_root: &Path) {
+        let norm = crate::security::normalize_workspace_key(ws_root);
+        self.trust_cache.remove(&norm);
+    }
+
+    /// Memoized `is_workspace_memory_trusted` reusing an already-open `proj_db` handle and
+    /// `cognitive_metadata_fingerprint()` so unsealed `WorkingSet`/`Symbol`/`TranscriptCursor`
+    /// mutations never trigger redundant `.seal_locks`, `.git/index`, SHA-256, or DPAPI calls.
+    pub(crate) fn is_workspace_memory_trusted_cached(
+        &mut self,
+        ws_root: &Path,
+        existing_pdb: Option<&LibreDb>,
+    ) -> bool {
+        if crate::security::is_private_brain_workspace(ws_root) {
+            return true;
+        }
+        let norm = crate::security::normalize_workspace_key(ws_root);
+        let ldb_path = ws_root.join(".agents").join("memory.ldb");
+        let Some(ref gdb) = self.global_db else {
+            return !ldb_path.exists();
+        };
+        let g_seq = gdb.commit_seq();
+        let git_sig = crate::security::git_index_stat_sig(ws_root);
+
+        // Locate an already-open `Arc<LibreDb>` for `ws_root` when caller did not supply one.
+        let cached_arc: Option<Arc<LibreDb>> = if existing_pdb.is_none() && ldb_path.is_file() {
+            let ck = canonical_brain_cache_key(&ldb_path);
+            self.brains.get(&ck).map(|b| Arc::clone(b.project_db()))
+        } else {
+            None
+        };
+        let pdb_opt: Option<&LibreDb> = existing_pdb.or(cached_arc.as_deref());
+
+        if let Some(pdb) = pdb_opt {
+            if ldb_path.is_file() && pdb.sync_from_disk_if_changed().is_ok() {
+                let cog_fp = pdb.cognitive_metadata_fingerprint();
+                if let Some(entry) = self.trust_cache.get(&norm) {
+                    if entry.trusted
+                        && entry.proj_cog_fp == cog_fp
+                        && entry.global_commit_seq == g_seq
+                        && entry.git_index_sig == git_sig
+                    {
+                        return true;
+                    }
+                }
+                #[cfg(test)]
+                {
+                    self.full_trust_checks_count = self.full_trust_checks_count.saturating_add(1);
+                }
+                let ok = crate::security::is_workspace_memory_trusted_with_db(
+                    Some(gdb),
+                    ws_root,
+                    Some(pdb),
+                );
+                if ok {
+                    if !self.trust_cache.contains_key(&norm)
+                        && self.trust_cache.len() >= MAX_TRUST_CACHE_ENTRIES
+                    {
+                        self.trust_cache.clear();
+                    }
+                    self.trust_cache.insert(
+                        norm,
+                        CachedWorkspaceTrust {
+                            proj_cog_fp: pdb.cognitive_metadata_fingerprint(),
+                            global_commit_seq: gdb.commit_seq(),
+                            git_index_sig: git_sig,
+                            trusted: true,
+                        },
+                    );
+                } else {
+                    self.trust_cache.remove(&norm);
+                }
+                return ok;
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.full_trust_checks_count = self.full_trust_checks_count.saturating_add(1);
+        }
+        let ok = crate::security::is_workspace_memory_trusted_with_db(Some(gdb), ws_root, None);
+        if !ok {
+            self.trust_cache.remove(&norm);
+        }
+        ok
+    }
+
+    /// Binds an active conversation ID (`cid`) to a verified `TRUSTED_LOCAL_DB` workspace root
+    /// so `PreInvocation` and omitted-`cwd` MCP calls stay anchored to the project the user is
+    /// actually working in (never populated from untrusted transcript strings).
+    pub(crate) fn record_verified_cid_workspace(&mut self, cid: &str, ws_root: &Path) {
+        let clean_cid = cid.trim();
+        if clean_cid.is_empty()
+            || crate::security::is_private_brain_workspace(ws_root)
+            || crate::security::is_forbidden_mcp_workspace_root(ws_root)
+        {
+            return;
+        }
+        let canon = crate::security::canonicalize_with_missing_tail(ws_root)
+            .unwrap_or_else(|| ws_root.to_path_buf());
+        if !canon.is_dir() {
+            return;
+        }
+        if let Some(ref pin) = self.pinned_workspace_root {
+            if crate::security::check_mcp_workspace_containment(&canon, pin).is_some() {
+                return;
+            }
+        }
+        if !self.active_verified_ws_by_cid.contains_key(clean_cid)
+            && self.active_verified_ws_by_cid.len() >= MAX_CID_WS_ENTRIES
+        {
+            if let Some(victim) = self.active_verified_ws_by_cid.keys().next().cloned() {
+                self.active_verified_ws_by_cid.remove(&victim);
+            }
+        }
+        self.active_verified_ws_by_cid
+            .insert(clean_cid.to_owned(), canon);
+    }
+
+    pub(crate) fn lookup_verified_cid_workspace(&self, cid: &str) -> Option<PathBuf> {
+        let clean_cid = cid.trim();
+        if clean_cid.is_empty() {
+            return None;
+        }
+        self.active_verified_ws_by_cid
+            .get(clean_cid)
+            .filter(|p| p.is_dir())
+            .cloned()
+    }
+
+    pub(crate) fn put_pre_inv_fast_entry(&mut self, cid: &str, entry: PreInvocationFastEntry) {
+        let clean_cid = cid.trim();
+        if clean_cid.is_empty() {
+            return;
+        }
+        if !self.pre_inv_fast_cache.contains_key(clean_cid)
+            && self.pre_inv_fast_cache.len() >= MAX_CID_WS_ENTRIES
+        {
+            if let Some(victim) = self.pre_inv_fast_cache.keys().next().cloned() {
+                self.pre_inv_fast_cache.remove(&victim);
+            }
+        }
+        self.pre_inv_fast_cache.insert(clean_cid.to_owned(), entry);
     }
 
     /// Registers host-verified workspace roots from Antigravity `PreInvocation` (`workspacePaths`)
@@ -295,6 +480,7 @@ impl McpServerState {
             if let Err(sync_err) = crate::security::check_global_trust_sync(gdb) {
                 self.brains.clear();
                 self.ram_session_fallback.clear();
+                self.trust_cache.clear();
                 return Err(sync_err);
             }
         } else if let Some(ref gp) = self.global_path {
@@ -302,12 +488,14 @@ impl McpServerState {
                 Ok(Some(gdb)) => {
                     self.brains.clear();
                     self.ram_session_fallback.clear();
+                    self.trust_cache.clear();
                     self.global_db = Some(gdb);
                 }
                 Ok(None) => {}
                 Err(err) => {
                     self.brains.clear();
                     self.ram_session_fallback.clear();
+                    self.trust_cache.clear();
                     return Err(err);
                 }
             }
@@ -316,6 +504,7 @@ impl McpServerState {
                 Ok(Some(gdb)) => {
                     self.brains.clear();
                     self.ram_session_fallback.clear();
+                    self.trust_cache.clear();
                     self.global_path = Some(default_global_ldb_path());
                     self.global_db = Some(gdb);
                 }
@@ -323,6 +512,7 @@ impl McpServerState {
                 Err(err) => {
                     self.brains.clear();
                     self.ram_session_fallback.clear();
+                    self.trust_cache.clear();
                     return Err(err);
                 }
             }
@@ -371,16 +561,21 @@ impl McpServerState {
             if !ldb_path.is_file() {
                 self.brains.remove(&cache_key);
                 self.clear_ram_sessions_for_cache_key(&cache_key);
+                self.invalidate_trust_cache_for_root(ws_root);
                 return None;
             }
             let pdb = Arc::clone(brain.project_db());
             match pdb.sync_from_disk_if_changed() {
-                Ok(false) => return Some(pdb),
+                Ok(false) => {
+                    if self.is_workspace_memory_trusted_cached(ws_root, Some(&pdb)) {
+                        return Some(pdb);
+                    }
+                    self.brains.remove(&cache_key);
+                    self.clear_ram_sessions_for_cache_key(&cache_key);
+                    return None;
+                }
                 Ok(true) => {
-                    if !crate::security::is_workspace_memory_trusted(
-                        self.global_db.as_deref(),
-                        ws_root,
-                    ) {
+                    if !self.is_workspace_memory_trusted_cached(ws_root, Some(&pdb)) {
                         self.brains.remove(&cache_key);
                         self.clear_ram_sessions_for_cache_key(&cache_key);
                         return None;
@@ -390,6 +585,7 @@ impl McpServerState {
                 Err(_) => {
                     self.brains.remove(&cache_key);
                     self.clear_ram_sessions_for_cache_key(&cache_key);
+                    self.invalidate_trust_cache_for_root(ws_root);
                     return None;
                 }
             }
@@ -398,11 +594,11 @@ impl McpServerState {
         if !ldb_path.is_file() {
             return None;
         }
-        if !crate::security::is_workspace_memory_trusted(self.global_db.as_deref(), ws_root) {
+        let pdb = LibreDb::open(&ldb_path).ok().map(Arc::new)?;
+        if !self.is_workspace_memory_trusted_cached(ws_root, Some(&pdb)) {
             return None;
         }
 
-        let pdb = LibreDb::open(&ldb_path).ok().map(Arc::new)?;
         let brain = OverlayBrain::open(self.global_db.clone(), Arc::clone(&pdb)).ok()?;
         insert_brain_bounded(&mut self.brains, cache_key, brain);
         Some(pdb)
