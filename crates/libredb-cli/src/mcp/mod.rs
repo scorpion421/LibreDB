@@ -365,8 +365,8 @@ impl McpServerState {
                     self.trust_cache.insert(
                         norm,
                         CachedWorkspaceTrust {
-                            proj_cog_fp: pdb.cognitive_metadata_fingerprint(),
-                            global_commit_seq: gdb.commit_seq(),
+                            proj_cog_fp: cog_fp,
+                            global_commit_seq: g_seq,
                             git_index_sig: git_sig,
                             trusted: true,
                         },

@@ -220,7 +220,7 @@ fn execute_skeleton_with_zero_repeat(
     Ok(out_blocks.join("\n"))
 }
 
-fn is_forbidden_external_readonly_path(path: &Path) -> bool {
+fn is_forbidden_external_readonly_path(path: &Path, unrestricted_personal: bool) -> bool {
     if path.as_os_str().is_empty() {
         return true;
     }
@@ -237,16 +237,20 @@ fn is_forbidden_external_readonly_path(path: &Path) -> bool {
     let low = norm.to_ascii_lowercase();
     let home_low = home_norm.to_ascii_lowercase();
     if low == home_low
-        || low == format!("{home_low}/.gemini")
         || low.starts_with(&format!("{home_low}/.gemini/libredb"))
-        || low.starts_with(&format!("{home_low}/.gemini/config"))
         || low.starts_with(&format!("{home_low}/.gemini/database"))
     {
         return true;
     }
-    low == "/etc"
-        || low.starts_with("/etc/")
-        || low == "/proc"
+    if !unrestricted_personal
+        && (low == format!("{home_low}/.gemini")
+            || low.starts_with(&format!("{home_low}/.gemini/config"))
+            || low == "/etc"
+            || low.starts_with("/etc/"))
+    {
+        return true;
+    }
+    low == "/proc"
         || low.starts_with("/proc/")
         || low == "/sys"
         || low.starts_with("/sys/")
@@ -259,7 +263,7 @@ fn is_forbidden_external_readonly_path(path: &Path) -> bool {
 
 /// Strictly read-only external code inspection (`skeleton`, `fim`, `grep`) enabled ONLY when
 /// unpinned and `mcp:allow_external_readonly = true` (set on `--profile personal`).
-/// Never opens or creates `.agents/memory.ldb` and always enforces `check_mcp_read_path_policy`.
+/// Never opens or creates `.agents/memory.ldb`.
 fn try_external_readonly_code_action(
     action: &str,
     args: &Value,
@@ -283,6 +287,8 @@ fn try_external_readonly_code_action(
     {
         return None;
     }
+    let unrestricted_personal =
+        crate::security::is_unrestricted_personal_access(state.global_db.as_deref());
     let protected = state.custom_protected_paths(None);
     let base_dir_opt: Option<PathBuf> = raw_cwd_arg
         .map(str::trim)
@@ -302,13 +308,17 @@ fn try_external_readonly_code_action(
             p.to_path_buf()
         };
         let canon = crate::security::canonicalize_with_missing_tail(&joined).unwrap_or(joined);
-        if is_forbidden_external_readonly_path(&canon) {
+        if is_forbidden_external_readonly_path(&canon, unrestricted_personal) {
             return Err(format!(
                 "LibreDB MCP access denied for restricted system/control-plane path: {}",
                 p.display()
             ));
         }
-        if let Some(err) = crate::security::check_mcp_read_path_policy(&canon, &protected) {
+        if let Some(err) = crate::security::check_mcp_read_path_policy_with_options(
+            &canon,
+            &protected,
+            unrestricted_personal,
+        ) {
             return Err(err);
         }
         Ok(canon)
@@ -475,6 +485,7 @@ fn try_external_readonly_code_action(
             sym,
             want_json,
             &protected,
+            unrestricted_personal,
         ),
         _ => None,
     }
@@ -491,6 +502,7 @@ fn run_external_readonly_grep_unlocked(
     sym: Option<&str>,
     want_json: bool,
     protected: &[String],
+    unrestricted_personal: bool,
 ) -> Option<Result<String, Box<dyn std::error::Error>>> {
     let base_dir_opt: Option<PathBuf> = raw_cwd_arg
         .map(str::trim)
@@ -510,13 +522,17 @@ fn run_external_readonly_grep_unlocked(
             p.to_path_buf()
         };
         let canon = crate::security::canonicalize_with_missing_tail(&joined).unwrap_or(joined);
-        if is_forbidden_external_readonly_path(&canon) {
+        if is_forbidden_external_readonly_path(&canon, unrestricted_personal) {
             return Err(format!(
                 "LibreDB MCP access denied for restricted system/control-plane path: {}",
                 p.display()
             ));
         }
-        if let Some(err) = crate::security::check_mcp_read_path_policy(&canon, protected) {
+        if let Some(err) = crate::security::check_mcp_read_path_policy_with_options(
+            &canon,
+            protected,
+            unrestricted_personal,
+        ) {
             return Err(err);
         }
         Ok(canon)
@@ -565,8 +581,13 @@ fn run_external_readonly_grep_unlocked(
     let prev_len = report.matches.len();
     report.matches.retain(|m| {
         let rp = ext_root.join(&m.file_path);
-        !is_forbidden_external_readonly_path(&rp)
-            && crate::security::check_mcp_read_path_policy(&rp, protected).is_none()
+        !is_forbidden_external_readonly_path(&rp, unrestricted_personal)
+            && crate::security::check_mcp_read_path_policy_with_options(
+                &rp,
+                protected,
+                unrestricted_personal,
+            )
+            .is_none()
     });
     if report.matches.len() != prev_len {
         let uniq: std::collections::HashSet<&str> =
@@ -653,6 +674,8 @@ pub(super) fn try_dispatch_heavy_tool_unlocked(
                     .is_some_and(crate::security::is_mcp_external_readonly_allowed)
             {
                 let protected = st.custom_protected_paths(None);
+                let unrestricted =
+                    crate::security::is_unrestricted_personal_access(st.global_db.as_deref());
                 drop(st);
                 return run_external_readonly_grep_unlocked(
                     args,
@@ -662,6 +685,7 @@ pub(super) fn try_dispatch_heavy_tool_unlocked(
                     sym,
                     want_json,
                     &protected,
+                    unrestricted,
                 );
             }
             return None;
@@ -710,8 +734,14 @@ pub(super) fn try_dispatch_heavy_tool_unlocked(
             tp.to_path_buf()
         }
     };
+    let unrestricted_personal =
+        crate::security::is_unrestricted_personal_access(global_db_opt.as_deref());
     let check_target_access = |p: &Path| -> Result<(), String> {
-        if let Some(err) = crate::security::check_mcp_read_path_policy(p, &protected_paths) {
+        if let Some(err) = crate::security::check_mcp_read_path_policy_with_options(
+            p,
+            &protected_paths,
+            unrestricted_personal,
+        ) {
             return Err(err);
         }
         if let Some(err) = crate::security::check_mcp_workspace_containment(p, &containment_root) {
@@ -1606,8 +1636,14 @@ pub(super) fn dispatch_tool(
                     tp.to_path_buf()
                 }
             };
+            let unrestricted_personal =
+                crate::security::is_unrestricted_personal_access(state.global_db.as_deref());
             let check_target_access = |p: &Path| -> Result<(), String> {
-                if let Some(err) = crate::security::check_mcp_read_path_policy(p, &protected_paths)
+                if let Some(err) = crate::security::check_mcp_read_path_policy_with_options(
+                    p,
+                    &protected_paths,
+                    unrestricted_personal,
+                )
                 {
                     return Err(err);
                 }
@@ -2388,7 +2424,13 @@ pub(super) fn dispatch_tool(
                 .into());
             }
             let protected = state.custom_protected_paths(Some(&proj_db));
-            if let Some(err) = crate::security::check_mcp_read_path_policy(&resolved_fp, &protected)
+            let unrestricted_personal =
+                crate::security::is_unrestricted_personal_access(state.global_db.as_deref());
+            if let Some(err) = crate::security::check_mcp_read_path_policy_with_options(
+                &resolved_fp,
+                &protected,
+                unrestricted_personal,
+            )
             {
                 return Err(err.into());
             }
@@ -2464,7 +2506,13 @@ pub(super) fn dispatch_tool(
                 .into());
             }
             let protected = state.custom_protected_paths(Some(&proj_db));
-            if let Some(err) = crate::security::check_mcp_read_path_policy(&resolved_fp, &protected)
+            let unrestricted_personal =
+                crate::security::is_unrestricted_personal_access(state.global_db.as_deref());
+            if let Some(err) = crate::security::check_mcp_read_path_policy_with_options(
+                &resolved_fp,
+                &protected,
+                unrestricted_personal,
+            )
             {
                 return Err(err.into());
             }

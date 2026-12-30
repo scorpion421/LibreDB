@@ -23,6 +23,20 @@ pub fn check_tool_write_path_policy_with_base(
     base_dir: Option<&Path>,
     custom_protected: &[String],
 ) -> Option<String> {
+    check_tool_write_path_policy_with_options(target_path, base_dir, custom_protected, false)
+}
+
+/// Profile-aware `PreToolUse` write path policy. Always protects LibreDB control-plane files,
+/// active `hooks.json` / `mcp_config.json`, raw `.agents/memory.ldb` binary integrity, Git hook
+/// execution hijacks, and explicit `custom_protected` entries; when `unrestricted_personal_access`
+/// is `false` (`--profile neutral`), also blocks writes to `.ssh`, `.aws`, `.kube`, `.pem`, `.key`,
+/// and OS credential paths.
+pub fn check_tool_write_path_policy_with_options(
+    target_path: &str,
+    base_dir: Option<&Path>,
+    custom_protected: &[String],
+    unrestricted_personal_access: bool,
+) -> Option<String> {
     let raw_p = Path::new(target_path.trim());
     for low in resolve_policy_candidate_paths(raw_p, base_dir) {
         let slash_low = format!("/{}", low.trim_start_matches('/'));
@@ -70,20 +84,42 @@ pub fn check_tool_write_path_policy_with_base(
                     .to_owned(),
             );
         }
-        if let Some(reason) = check_credential_store_path(&slash_low, custom_protected) {
-            let is_synthetic_pem = (slash_low.ends_with(".pem") || slash_low.ends_with(".key"))
-                && !slash_low.ends_with(".vault.key")
-                && !slash_low.contains("/.ssh/")
-                && !slash_low.contains("/.gnupg/")
-                && !slash_low.contains("/.aws/")
-                && !slash_low.contains("/.azure/")
-                && !slash_low.contains("/.kube/")
-                && !slash_low.contains("/.gemini/config/credentials/")
-                && libredb_cognitive::is_synthetic_test_fixture_path(&slash_low);
-            if !is_synthetic_pem {
-                return Some(format!(
-                    "Writing to sensitive credential/key/control-plane path is blocked ({reason})."
-                ));
+        if let Some(reason) = check_custom_protected_only(&slash_low, custom_protected) {
+            return Some(format!(
+                "Writing to sensitive credential/key/control-plane path is blocked ({reason})."
+            ));
+        }
+        let fname = slash_low.rsplit('/').next().unwrap_or(&slash_low);
+        if fname == ".vault.key"
+            || fname.starts_with(".vault.key.")
+            || matches!(
+                fname,
+                "customizations.ldb"
+                    | "customizations.db"
+                    | "default_memory.ldb"
+                    | "quarantined_workspace.ldb"
+            )
+        {
+            return Some(format!(
+                "Writing to sensitive credential/key/control-plane path is blocked (credential/key/control-plane file '{fname}')."
+            ));
+        }
+        if !unrestricted_personal_access {
+            if let Some(reason) = check_credential_store_path(&slash_low, &[]) {
+                let is_synthetic_pem = (slash_low.ends_with(".pem") || slash_low.ends_with(".key"))
+                    && !slash_low.ends_with(".vault.key")
+                    && !slash_low.contains("/.ssh/")
+                    && !slash_low.contains("/.gnupg/")
+                    && !slash_low.contains("/.aws/")
+                    && !slash_low.contains("/.azure/")
+                    && !slash_low.contains("/.kube/")
+                    && !slash_low.contains("/.gemini/config/credentials/")
+                    && libredb_cognitive::is_synthetic_test_fixture_path(&slash_low);
+                if !is_synthetic_pem {
+                    return Some(format!(
+                        "Writing to sensitive credential/key/control-plane path is blocked ({reason})."
+                    ));
+                }
             }
         }
     }
@@ -96,26 +132,70 @@ pub fn check_mcp_read_path_policy(
     target_path: &Path,
     custom_protected: &[String],
 ) -> Option<String> {
+    check_mcp_read_path_policy_with_options(target_path, custom_protected, false)
+}
+
+/// Profile-aware `libredb-mcp` read policy. When `unrestricted_personal_access` is `true`
+/// (`--profile personal`), allows reading local user `.env`, `.pem`, and config files while keeping
+/// LibreDB's own `.vault.key` / `customizations.ldb` control-plane files and explicit
+/// `custom_protected` entries isolated.
+pub fn check_mcp_read_path_policy_with_options(
+    target_path: &Path,
+    custom_protected: &[String],
+    unrestricted_personal_access: bool,
+) -> Option<String> {
     for low in resolve_policy_candidate_paths(target_path, None) {
         let slash_low = format!("/{}", low.trim_start_matches('/'));
-        if let Some(reason) = check_credential_store_path(&slash_low, custom_protected) {
+        if slash_low.contains("/.gemini/libredb/")
+            || slash_low.ends_with("/.gemini/libredb")
+            || slash_low.contains("/.gemini/database/")
+        {
+            return Some(format!(
+                "LibreDB MCP access denied for LibreDB control-plane directory: {}",
+                target_path.display()
+            ));
+        }
+        let fname = slash_low.rsplit('/').next().unwrap_or(&slash_low);
+        if fname == ".vault.key"
+            || fname.starts_with(".vault.key.")
+            || matches!(
+                fname,
+                "customizations.ldb"
+                    | "customizations.db"
+                    | "default_memory.ldb"
+                    | "quarantined_workspace.ldb"
+            )
+        {
+            return Some(format!(
+                "LibreDB MCP access denied for protected path (credential/key/control-plane file '{fname}'): {}",
+                target_path.display()
+            ));
+        }
+        if let Some(reason) = check_custom_protected_only(&slash_low, custom_protected) {
             return Some(format!(
                 "LibreDB MCP access denied for protected path ({reason}): {}",
                 target_path.display()
             ));
         }
-        let fname = slash_low.rsplit('/').next().unwrap_or(&slash_low);
-        if fname == ".env"
-            || (fname.starts_with(".env.")
-                && !fname.ends_with(".example")
-                && !fname.ends_with(".sample")
-                && !fname.ends_with(".template")
-                && !fname.ends_with(".dist"))
-        {
-            return Some(format!(
-                "LibreDB MCP access denied for dotenv secret file: {}",
-                target_path.display()
-            ));
+        if !unrestricted_personal_access {
+            if let Some(reason) = check_credential_store_path(&slash_low, &[]) {
+                return Some(format!(
+                    "LibreDB MCP access denied for protected path ({reason}): {}",
+                    target_path.display()
+                ));
+            }
+            if fname == ".env"
+                || (fname.starts_with(".env.")
+                    && !fname.ends_with(".example")
+                    && !fname.ends_with(".sample")
+                    && !fname.ends_with(".template")
+                    && !fname.ends_with(".dist"))
+            {
+                return Some(format!(
+                    "LibreDB MCP access denied for dotenv secret file: {}",
+                    target_path.display()
+                ));
+            }
         }
     }
     None
@@ -436,6 +516,10 @@ pub(super) fn check_credential_store_path(low_norm: &str, custom_protected: &[St
     {
         return Some(format!("credential/key/control-plane file '{fname}'"));
     }
+    check_custom_protected_only(low_norm, custom_protected)
+}
+
+fn check_custom_protected_only(low_norm: &str, custom_protected: &[String]) -> Option<String> {
     for custom in custom_protected {
         let raw_c = custom.trim();
         if raw_c.is_empty() {

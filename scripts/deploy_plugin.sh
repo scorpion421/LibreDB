@@ -37,9 +37,9 @@ done
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PROJECT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-LIBRE_VERSION=$(tr -d ' \t\r\n' < "$PROJECT_ROOT/VERSION" 2>/dev/null || echo "2.6.1")
+LIBRE_VERSION=$(tr -d ' \t\r\n' < "$PROJECT_ROOT/VERSION" 2>/dev/null || echo "2.6.2")
 case "$LIBRE_VERSION" in
-    ""|*[!0-9A-Za-z._+-]*) LIBRE_VERSION="2.6.1" ;;
+    ""|*[!0-9A-Za-z._+-]*) LIBRE_VERSION="2.6.2" ;;
 esac
 USER_HOME="${HOME:-$(pwd)}"
 GEMINI_DIR="$USER_HOME/.gemini"
@@ -442,6 +442,7 @@ EOF
 if [ "$PROFILE" = "personal" ]; then
     "$TARGET_EXE" config unset "hook:subagent_flash_routing" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "hook:exploratory_firewall" --global "$GLOBAL_LDB" >/dev/null
+    "$TARGET_EXE" config set "security:unrestricted_personal_access" "true" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config set "mcp:allow_untrusted_workspaces" "true" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config set "mcp:allow_external_readonly" "true" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config set "mcp:allow_global_savings" "true" --global "$GLOBAL_LDB" >/dev/null
@@ -451,6 +452,7 @@ if [ "$PROFILE" = "personal" ]; then
 else
     "$TARGET_EXE" config unset "hook:subagent_flash_routing" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "hook:exploratory_firewall" --global "$GLOBAL_LDB" >/dev/null
+    "$TARGET_EXE" config unset "security:unrestricted_personal_access" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "mcp:allow_untrusted_workspaces" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "mcp:allow_external_readonly" --global "$GLOBAL_LDB" >/dev/null
     "$TARGET_EXE" config unset "mcp:allow_global_savings" --global "$GLOBAL_LDB" >/dev/null

@@ -12,7 +12,7 @@ use crate::gravity::compute_gravity_plan;
 use crate::io::{OsFileBackend, StorageBackend};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -203,8 +203,8 @@ struct SnapshotState {
     inodes: HashMap<u64, Inode>,
     /// Overflow synapses (`> 4`) cached in memory alongside Inodes for `O(1)` zero-hop graph walks.
     overflow_synapses: HashMap<u64, Vec<Synapse>>,
-    /// Active logical key directory `(kind, key) -> active_node_id`.
-    key_dir: HashMap<(NodeKind, String), u64>,
+    /// Active logical key directory `(kind, key) -> active_node_id`, ordered for `O(log N)` prefix range queries.
+    key_dir: BTreeMap<(NodeKind, String), u64>,
     /// Reverse lookup `node_id -> (kind, key)` for lossless snapshot serialization.
     reverse_keys: HashMap<u64, (NodeKind, String)>,
 }
@@ -282,13 +282,14 @@ impl LibreDb {
         self.state.read().superblock.compaction_count
     }
 
-    /// Checks in RAM (zero allocations, zero disk I/O) whether any active keyed node of `kind`
-    /// has a key beginning with `prefix`.
+    /// Checks in RAM in `O(log N)` via `BTreeMap::range` (zero disk I/O) whether any active keyed
+    /// node of `kind` has a key beginning with `prefix`.
     pub fn has_active_key_prefix(&self, kind: NodeKind, prefix: &str) -> bool {
         let snap = self.state.read();
         snap.key_dir
-            .keys()
-            .any(|(k, key)| *k == kind && key.starts_with(prefix))
+            .range((kind, prefix.to_owned())..)
+            .next()
+            .is_some_and(|((k, key), _)| *k == kind && key.starts_with(prefix))
     }
 
     /// Computes a deterministic, zero-disk-I/O in-RAM fingerprint over all active sealed cognitive
@@ -461,7 +462,7 @@ impl LibreDb {
             superblock: sb,
             inodes: HashMap::new(),
             overflow_synapses: HashMap::new(),
-            key_dir: HashMap::new(),
+            key_dir: BTreeMap::new(),
             reverse_keys: HashMap::new(),
         })
     }
@@ -470,7 +471,7 @@ impl LibreDb {
         let sb = Self::read_disk_superblock(backend, file_len)?;
 
         let mut inodes: HashMap<u64, Inode> = HashMap::new();
-        let mut key_dir: HashMap<(NodeKind, String), u64> = HashMap::new();
+        let mut key_dir: BTreeMap<(NodeKind, String), u64> = BTreeMap::new();
         let mut reverse_keys: HashMap<u64, (NodeKind, String)> = HashMap::new();
 
         // 1. Load consolidated BaseSnapshot (`LDBS`) if present.
@@ -592,7 +593,7 @@ impl LibreDb {
         range_start: u64,
         range_end: u64,
         inodes: &mut HashMap<u64, Inode>,
-        key_dir: &mut HashMap<(NodeKind, String), u64>,
+        key_dir: &mut BTreeMap<(NodeKind, String), u64>,
         reverse_keys: &mut HashMap<u64, (NodeKind, String)>,
         overflow_synapses: &mut HashMap<u64, Vec<Synapse>>,
     ) -> Result<()> {
@@ -1990,10 +1991,12 @@ impl LibreDb {
         }
         let snap = self.state.read();
         let mut hits: Vec<(u64, f64)> = Vec::new();
-        for ((k_kind, key_str), &nid) in &snap.key_dir {
-            if *k_kind != kind {
-                continue;
-            }
+        for ((k_kind, key_str), &nid) in snap
+            .key_dir
+            .range((kind, String::new())..)
+            .take_while(|((k, _), _)| *k == kind)
+        {
+            let _ = k_kind;
             let Some(ino) = snap.inodes.get(&nid) else {
                 continue;
             };
@@ -2682,7 +2685,7 @@ impl LibreDb {
             new_inodes_map.insert(ino.node_id, ino);
         }
 
-        let mut new_key_dir = HashMap::new();
+        let mut new_key_dir = BTreeMap::new();
         let mut new_rev_keys = HashMap::new();
         apply_key_mutations(&mut new_key_dir, &mut new_rev_keys, key_ops);
 
@@ -3078,7 +3081,7 @@ fn read_overflow_synapses(
 }
 
 fn apply_key_mutations(
-    key_dir: &mut HashMap<(NodeKind, String), u64>,
+    key_dir: &mut BTreeMap<(NodeKind, String), u64>,
     reverse_keys: &mut HashMap<u64, (NodeKind, String)>,
     ops: Vec<KeyMutation>,
 ) {
@@ -3409,10 +3412,27 @@ mod tests {
         );
         assert!(db.commit_seq() > seq0);
 
-        // Deprecating the tentative edit clears `has_active_key_prefix` in O(1) RAM:
+        // Deprecating the tentative edit clears `has_active_key_prefix` in O(log N) BTreeMap RAM,
+        // even when lexicographically adjacent keys or other `NodeKind` keys share the prefix:
+        db.put(
+            WriteRequest::new(NodeKind::WorkingSet, b"neighbor1".to_vec())
+                .with_key("tentative_edis::before"),
+        )
+        .unwrap();
+        db.put(
+            WriteRequest::new(NodeKind::WorkingSet, b"neighbor2".to_vec())
+                .with_key("tentative_edit_after"),
+        )
+        .unwrap();
+        db.put(
+            WriteRequest::new(NodeKind::Symbol, b"other_kind".to_vec())
+                .with_key("tentative_edit::wrong_kind"),
+        )
+        .unwrap();
         db.deprecate_key(NodeKind::WorkingSet, "tentative_edit::src/lib.rs")
             .unwrap();
         assert!(!db.has_active_key_prefix(NodeKind::WorkingSet, "tentative_edit::"));
+        assert!(db.has_active_key_prefix(NodeKind::Symbol, "tentative_edit::"));
 
         // Cognitive writes (Fact, Decision, sys::trust_seals) MUST change the fingerprint!
         db.put(

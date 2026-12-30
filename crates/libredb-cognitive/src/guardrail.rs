@@ -199,6 +199,19 @@ pub fn check_text_guardrails_with_options(
 
 /// Checks a shell command string (`run_command`) for operational, SemVer, and SOC security guardrails.
 pub fn check_command_guardrails(cmd_line: &str) -> Option<GuardrailViolation> {
+    check_command_guardrails_with_options(cmd_line, false)
+}
+
+/// Evaluates shell command guardrails (`run_command`). When `unrestricted_personal_access` is
+/// `false` (`--profile neutral` and `libredb guardrail check`), enforces full `.vault.key` /
+/// `.seal_locks` / `.host_roots.json` / `.quarantine_notified.json` shell isolation with zero
+/// search-tool exceptions. When `true` (`--profile personal`), lifts local inspection handcuffs
+/// while keeping SemVer tag immutability, zero-polling, SOC staging, Git hook hijack, and
+/// `no-agent-self-trust` (`libredb trust`) workflow protections active.
+pub fn check_command_guardrails_with_options(
+    cmd_line: &str,
+    unrestricted_personal_access: bool,
+) -> Option<GuardrailViolation> {
     let trimmed = cmd_line.trim();
     if trimmed.is_empty() {
         return None;
@@ -287,8 +300,11 @@ pub fn check_command_guardrails(cmd_line: &str) -> Option<GuardrailViolation> {
     }
 
     // 5. Block Git execution-hook hijacks (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
-    //    `protocol.ext.allow`) and shell tampering/exfiltration targeting `.vault.key` or `.seal_locks`.
-    if let Some(reason) = detect_git_exec_or_vault_tamper_command(&cmd_low) {
+    //    `protocol.ext.allow`) and (on strict/neutral profiles) shell access targeting
+    //    `.vault.key`, `.seal_locks`, `.host_roots.json`, or `.quarantine_notified.json`.
+    if let Some(reason) =
+        detect_git_exec_or_vault_tamper_command(&cmd_low, unrestricted_personal_access)
+    {
         return Some(GuardrailViolation {
             rule: "no-git-exec-hijack-or-vault-tamper".to_owned(),
             severity: "CRITICAL".to_owned(),
@@ -574,59 +590,10 @@ fn core_fsmonitor_overrides_command(cmd_low: &str) -> bool {
     false
 }
 
-fn is_readonly_code_search_command(cmd_low: &str) -> bool {
-    if cmd_low.contains(';')
-        || cmd_low.contains("&&")
-        || cmd_low.contains("||")
-        || cmd_low.contains('>')
-        || cmd_low.contains(".gemini")
-        || cmd_low.contains("get-content")
-        || cmd_low.contains("cat ")
-        || cmd_low.contains("type ")
-    {
-        return false;
-    }
-    let stages = split_command_segments(cmd_low);
-    if stages.is_empty() {
-        return false;
-    }
-    let first = stages[0].trim_start();
-    let is_search_bin = first.starts_with("rg ")
-        || first.starts_with("rg.exe ")
-        || first.starts_with("ripgrep ")
-        || first.starts_with("grep ")
-        || first.starts_with("git grep ")
-        || first.starts_with("git diff ")
-        || first.starts_with("git log ")
-        || first.starts_with("git show ")
-        || first.starts_with("select-string ");
-    if !is_search_bin {
-        return false;
-    }
-    for stage in stages.iter().skip(1) {
-        let st = stage.trim_start();
-        let ok_filter = st.starts_with("head")
-            || st.starts_with("tail")
-            || st.starts_with("wc")
-            || st.starts_with("sort")
-            || st.starts_with("uniq")
-            || st.starts_with("grep ")
-            || st.starts_with("rg ")
-            || st.starts_with("findstr ")
-            || st.starts_with("select-object")
-            || st.starts_with("select ")
-            || st.starts_with("select-string")
-            || st.starts_with("measure-object")
-            || st.starts_with("measure")
-            || st.starts_with("out-string");
-        if !ok_filter {
-            return false;
-        }
-    }
-    true
-}
-
-fn detect_git_exec_or_vault_tamper_command(cmd_low: &str) -> Option<&'static str> {
+fn detect_git_exec_or_vault_tamper_command(
+    cmd_low: &str,
+    unrestricted_personal_access: bool,
+) -> Option<&'static str> {
     if core_fsmonitor_overrides_command(cmd_low) {
         return Some(
             "Overriding Git execution hooks, fsmonitor, SSH command, or ext protocol via shell commands is prohibited.",
@@ -646,11 +613,11 @@ fn detect_git_exec_or_vault_tamper_command(cmd_low: &str) -> Option<&'static str
             );
         }
     }
-    if (cmd_low.contains(".vault.key")
-        || cmd_low.contains(".seal_locks")
-        || cmd_low.contains(".host_roots.json")
-        || cmd_low.contains(".quarantine_notified.json"))
-        && !is_readonly_code_search_command(cmd_low)
+    if !unrestricted_personal_access
+        && (cmd_low.contains(".vault.key")
+            || cmd_low.contains(".seal_locks")
+            || cmd_low.contains(".host_roots.json")
+            || cmd_low.contains(".quarantine_notified.json"))
     {
         return Some(
             "Direct shell access to LibreDB '.vault.key', '.seal_locks', '.host_roots.json', or '.quarantine_notified.json' security state is prohibited.",
@@ -1921,7 +1888,6 @@ mod tests {
             "libredb trust --help",
             r#"git commit -m "block libredb trust from agent""#,
             r#"rg "libredb trust" crates/"#,
-            r#"rg ".host_roots.json" crates/"#,
         ] {
             let v = check_command_guardrails(allowed);
             assert!(
@@ -1933,12 +1899,18 @@ mod tests {
         for tamper in [
             r"cat ~/.gemini/libredb/.host_roots.json",
             r"Remove-Item C:\Users\u\.gemini\libredb\.quarantine_notified.json",
+            r#"rg ".host_roots.json" crates/"#,
         ] {
             let v = check_command_guardrails(tamper);
             assert!(
                 v.is_some_and(|x| x.rule == "no-git-exec-hijack-or-vault-tamper"),
-                "expected vault/session tamper block for '{tamper}'"
+                "expected strict neutral vault/session tamper block for '{tamper}'"
             );
         }
+        assert!(
+            check_command_guardrails_with_options(r#"rg ".host_roots.json" crates/"#, true)
+                .is_none(),
+            "expected unrestricted personal profile to allow local code search"
+        );
     }
 }

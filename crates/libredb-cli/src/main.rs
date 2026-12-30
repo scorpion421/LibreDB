@@ -2003,6 +2003,7 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "run" => {
             let mut max_lines = output_fold::DEFAULT_FOLD_MAX_LINES;
             let mut cwd_opt: Option<PathBuf> = None;
+            let mut global_opt: Option<PathBuf> = None;
             let mut want_json = false;
             let mut i = 0usize;
             while i < sub_args.len() {
@@ -2041,6 +2042,14 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     i += 2;
                     continue;
                 }
+                if tok == "--global" {
+                    let val = sub_args
+                        .get(i + 1)
+                        .ok_or("Missing path for --global in 'run'")?;
+                    global_opt = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
                 if let Some(val) = tok
                     .strip_prefix("--cwd=")
                     .or_else(|| tok.strip_prefix("--project="))
@@ -2071,8 +2080,17 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let program = &sub_args[i];
             let child_args = &sub_args[i + 1..];
-            let (report, exit_code) =
-                output_fold::run_folded_command(program, child_args, cwd_opt.as_deref(), max_lines)?;
+            let unrestricted_personal = hooks::open_global_ldb_checked(global_opt.as_deref())
+                .ok()
+                .flatten()
+                .is_some_and(|gdb| security::is_unrestricted_personal_access(Some(&gdb)));
+            let (report, exit_code) = output_fold::run_folded_command_with_options(
+                program,
+                child_args,
+                cwd_opt.as_deref(),
+                max_lines,
+                unrestricted_personal,
+            )?;
             let rendered = if want_json {
                 serde_json::to_string_pretty(&report)?
             } else {
@@ -2774,6 +2792,7 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         "snapshots_pruned": crep.snapshots_pruned,
                         "typo_pitfalls_pruned": crep.typo_pitfalls_pruned,
                         "orphaned_working_set_pruned": crep.orphaned_working_set_pruned,
+                        "conflicting_version_facts": crep.conflicting_version_facts,
                         "cold_nodes_archived": comp.cold_nodes_archived,
                     }))?
                 );
@@ -2791,6 +2810,17 @@ fn run_with_args(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     crep.orphaned_working_set_pruned,
                     comp.cold_nodes_archived
                 );
+                if !crep.conflicting_version_facts.is_empty() {
+                    let summary = crep
+                        .conflicting_version_facts
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "  [NOTE] Coexisting version facts preserved (retire obsolete keys via deprecate_facts if needed): {summary}"
+                    );
+                }
             }
         }
         cmd @ ("stats" | "status") => {

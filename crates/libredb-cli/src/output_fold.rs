@@ -2,7 +2,9 @@
 //! and deterministic build/test CLI output folding (`libredb fold`, `libredb run`).
 
 use libredb_cognitive::skeleton::read_bounded_source_file;
-use libredb_cognitive::{check_command_guardrails, is_sensitive_staged_file, FileSkeleton};
+use libredb_cognitive::{
+    check_command_guardrails_with_options, is_sensitive_staged_file, FileSkeleton,
+};
 use serde::Serialize;
 use std::io::Read;
 use std::path::Path;
@@ -1298,11 +1300,22 @@ pub fn format_folded_output_compact(rep: &FoldedOutputReport) -> String {
 /// Executes a command directly (without a shell wrapper) after validating it against
 /// `check_command_guardrails`, captures bounded stdout and stderr concurrently, and returns
 /// the folded output report along with the exact child exit code.
+#[cfg(test)]
 pub fn run_folded_command(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
     max_lines: usize,
+) -> Result<(FoldedOutputReport, i32), String> {
+    run_folded_command_with_options(program, args, cwd, max_lines, false)
+}
+
+pub fn run_folded_command_with_options(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    max_lines: usize,
+    unrestricted_personal_access: bool,
 ) -> Result<(FoldedOutputReport, i32), String> {
     let prog = program.trim();
     if prog.is_empty() {
@@ -1328,7 +1341,9 @@ pub fn run_folded_command(
     display_parts.extend(args.iter().cloned());
     let cmd_display = display_parts.join(" ");
 
-    if let Some(v) = check_command_guardrails(&cmd_display) {
+    if let Some(v) =
+        check_command_guardrails_with_options(&cmd_display, unrestricted_personal_access)
+    {
         return Err(format!(
             "LibreDB guardrail blocked 'libredb run': [{}] {}",
             v.rule, v.message

@@ -191,30 +191,40 @@ pub struct ConsolidateReport {
     pub snapshots_pruned: usize,
     pub typo_pitfalls_pruned: usize,
     pub orphaned_working_set_pruned: usize,
+    pub conflicting_version_facts: Vec<(String, String)>,
 }
 
 const MAX_ACTIVE_SNAPSHOTS: usize = 5;
 const LATEST_SNAPSHOT_KEY: &str = "latest_snapshot";
-const VERSION_FACT_ALIAS_KEYS: &[&str] = &[
-    "active_version",
-    "release_version",
-    "current_version",
-    "project_version",
-    "app_version",
-    "crate_version",
-    "package_version",
-    "latest_version",
-    "latest_release_version",
-    "latest_released_version",
-    "latest_verified_version",
-    "staged_release_version",
-];
 
-fn is_version_alias_fact_key(key: &str) -> bool {
+fn is_legacy_direct_version_synonym(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "current_version" | "release_version"
+    )
+}
+
+fn is_advisory_version_fact_key(key: &str) -> bool {
     let low = key.trim().to_ascii_lowercase();
-    VERSION_FACT_ALIAS_KEYS.contains(&low.as_str())
-        || (low.starts_with("latest_") && low.ends_with("_release"))
-        || (low.starts_with("latest_release_") && low.len() <= 32)
+    if !(low == "version" || low.ends_with("_version")) {
+        return false;
+    }
+    !matches!(
+        low.as_str(),
+        "schema_version"
+            | "protocol_version"
+            | "rust_version"
+            | "msrv_version"
+            | "min_rust_version"
+            | "python_version"
+            | "node_version"
+            | "edition_version"
+            | "format_version"
+            | "api_version"
+    ) && !low.ends_with("_schema_version")
+        && !low.ends_with("_protocol_version")
+        && !low.ends_with("_format_version")
+        && !low.ends_with("_api_version")
 }
 
 fn is_repo_path_alias_fact_key(key: &str) -> bool {
@@ -384,14 +394,14 @@ pub fn execute_atomic_batch(db: &LibreDb, spec: &AtomicBatchSpec) -> Result<Atom
     let mut decision_indices: Vec<(usize, String)> = Vec::new();
     let mut auto_deprecate_fact_keys: Vec<String> = Vec::new();
 
-    // Detect singleton alias collisions (`active_version` / `repo_path`) so stale competing keys
-    // are superseded automatically when a newer value in the same alias group is committed.
-    let writing_version_alias = spec.facts.iter().any(|(k, _)| is_version_alias_fact_key(k));
+    // Detect singleton repo_path alias collisions (`repo_path` / `*_repo_path`) without ever
+    // guessing across version keys (`latest_release_tag`, `latest_release_commit`, `crate_version`,
+    // `latest_beta_version`, etc. remain untouched unless explicitly listed in `deprecate_facts`).
     let writing_repo_path_alias = spec
         .facts
         .iter()
         .any(|(k, _)| is_repo_path_alias_fact_key(k));
-    if writing_version_alias || writing_repo_path_alias {
+    if writing_repo_path_alias {
         let incoming_low: std::collections::HashSet<String> = spec
             .facts
             .iter()
@@ -403,9 +413,7 @@ pub fn execute_atomic_batch(db: &LibreDb, spec: &AtomicBatchSpec) -> Result<Atom
             if incoming_low.contains(&low) {
                 continue;
             }
-            if (writing_version_alias && is_version_alias_fact_key(&existing_k))
-                || (writing_repo_path_alias && is_repo_path_alias_fact_key(&existing_k))
-            {
+            if is_repo_path_alias_fact_key(&existing_k) {
                 auto_deprecate_fact_keys.push(existing_k);
             }
         }
@@ -573,43 +581,67 @@ pub fn consolidate_workspace_memory(
     let _deferred = db.begin_deferred_sync();
     let mut rep = ConsolidateReport::default();
 
-    // 1. Consolidate version and repo_path fact alias groups.
+    // 1. Consolidate repo_path aliases and audit version facts non-destructively (never overwrite
+    //    an existing `active_version` or touch `latest_release_tag` / `latest_release_commit`!).
     let fact_inodes = db.list_inodes(Some(NodeKind::Fact), false);
-    let mut version_group: Vec<(u64, u64, String)> = Vec::new();
+    let mut version_entries: Vec<(String, String)> = Vec::new();
     let mut repo_group: Vec<(u64, u64, String)> = Vec::new();
     for (ino, key_opt, _) in fact_inodes {
         let Some(k) = key_opt else { continue };
-        if is_version_alias_fact_key(&k) {
-            version_group.push((ino.updated_ns, ino.node_id, k));
-        } else if is_repo_path_alias_fact_key(&k) {
-            repo_group.push((ino.updated_ns, ino.node_id, k));
-        }
-    }
-    if version_group.len() > 1
-        || (version_group.len() == 1 && version_group[0].2 != "active_version")
-    {
-        version_group.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        if let Some((_, best_id, best_k)) = version_group.first().cloned() {
-            if let Ok(rec) = db.get(best_id) {
+        if is_advisory_version_fact_key(&k) {
+            if let Ok(rec) = db.get(ino.node_id) {
                 let raw = String::from_utf8_lossy(&rec.payload);
                 let val = raw
                     .split_once('=')
                     .map(|(_, v)| v.trim().to_owned())
                     .unwrap_or_else(|| raw.trim().to_owned());
-                if best_k != "active_version" {
-                    let body = format!("active_version = {val}");
-                    db.put(
-                        WriteRequest::new(NodeKind::Fact, body.into_bytes())
-                            .with_key("active_version")
-                            .with_importance(200),
-                    )?;
-                }
+                version_entries.push((k, val));
             }
-            for (_, _, k) in version_group {
-                if k != "active_version" && db.deprecate_key(NodeKind::Fact, &k).unwrap_or(false) {
+        } else if is_repo_path_alias_fact_key(&k) {
+            repo_group.push((ino.updated_ns, ino.node_id, k));
+        }
+    }
+    let active_ver_opt = version_entries
+        .iter()
+        .find(|(k, _)| k == "active_version")
+        .map(|(_, v)| v.clone());
+    if let Some(ref active_val) = active_ver_opt {
+        // Safe lossless deduplication: retire `current_version` / `release_version` ONLY when its
+        // value is already identical to `active_version`.
+        let mut retained = Vec::with_capacity(version_entries.len());
+        for (k, v) in version_entries {
+            if k != "active_version" && is_legacy_direct_version_synonym(&k) && &v == active_val {
+                if db.deprecate_key(NodeKind::Fact, &k).unwrap_or(false) {
                     rep.version_facts_merged += 1;
+                    continue;
                 }
             }
+            retained.push((k, v));
+        }
+        version_entries = retained;
+    } else if version_entries.len() == 1 && is_legacy_direct_version_synonym(&version_entries[0].0)
+    {
+        // Unambiguous single legacy synonym (`current_version` / `release_version`) when
+        // `active_version` does not exist yet: promote without guessing across competing values.
+        let (old_k, val) = version_entries[0].clone();
+        let body = format!("active_version = {val}");
+        db.put(
+            WriteRequest::new(NodeKind::Fact, body.into_bytes())
+                .with_key("active_version")
+                .with_importance(200),
+        )?;
+        if db.deprecate_key(NodeKind::Fact, &old_k).unwrap_or(false) {
+            rep.version_facts_merged += 1;
+        }
+        version_entries = vec![("active_version".to_owned(), val)];
+    }
+    if version_entries.len() > 1 {
+        let mut distinct_vals: Vec<&str> = version_entries.iter().map(|(_, v)| v.as_str()).collect();
+        distinct_vals.sort_unstable();
+        distinct_vals.dedup();
+        if distinct_vals.len() > 1 || active_ver_opt.is_none() {
+            version_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            rep.conflicting_version_facts = version_entries;
         }
     }
     if repo_group.len() > 1 || (repo_group.len() == 1 && repo_group[0].2 != "repo_path") {

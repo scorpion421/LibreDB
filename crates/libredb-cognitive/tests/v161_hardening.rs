@@ -1,10 +1,10 @@
 use libredb_cognitive::{
-    check_command_guardrails, check_german_prose_style, extract_error_file_hint, index_workspace,
-    is_banal_syntax_error, is_code_learning_eligible_path, learning_state_report,
-    reconcile_tentative_edits, record_error_cue, sanitize_learning_artifacts,
-    stage_tentative_file_edit, CognitiveEngine, ErrorPitfallBook, LearnedPitfallEntry,
-    OverlayBrain, PendingErrorCue, PulseRequest, ReflexEngine, ReflexRule,
-    ERROR_PITFALL_BOOK_KEY, PENDING_ERROR_CUES_KEY,
+    check_command_guardrails, check_command_guardrails_with_options, check_german_prose_style,
+    extract_error_file_hint, index_workspace, is_banal_syntax_error,
+    is_code_learning_eligible_path, learning_state_report, reconcile_tentative_edits,
+    record_error_cue, sanitize_learning_artifacts, stage_tentative_file_edit, CognitiveEngine,
+    ErrorPitfallBook, LearnedPitfallEntry, OverlayBrain, PendingErrorCue, PulseRequest,
+    ReflexEngine, ReflexRule, ERROR_PITFALL_BOOK_KEY, PENDING_ERROR_CUES_KEY,
 };
 use libredb_core::{EdgeKind, LibreDb, NodeKind, WriteRequest};
 use std::fs;
@@ -1304,17 +1304,21 @@ fn reflex_word_boundaries_and_prose_only_morphological_german_guardrails() {
     for allowed_cmd in [
         "Invoke-Command -ComputerName srv01 -ScriptBlock { schtasks /query /tn demo }",
         "git -c core.fsmonitor=false status",
-        "rg \".vault.key\" crates/",
     ] {
         assert!(
             check_command_guardrails(allowed_cmd).is_none(),
             "Read-only diagnostic command should be allowed: {allowed_cmd}"
         );
     }
+    assert!(
+        check_command_guardrails_with_options("rg \".vault.key\" crates/", true).is_none(),
+        "Personal profile must allow local rg code search"
+    );
     for blocked_cmd in [
         "Invoke-Command -ComputerName srv01 -ScriptBlock { schtasks /create /tn demo /tr calc.exe /sc once /st 12:00 }",
         "git -c core.fsmonitor=./evil.sh status",
         "cat ~/.gemini/libredb/.vault.key",
+        "rg \".vault.key\" crates/",
     ] {
         assert!(
             check_command_guardrails(blocked_cmd).is_some(),

@@ -10,8 +10,8 @@ $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $VersionFile = Join-Path $ProjectRoot "VERSION"
-$LibreVersion = if (Test-Path $VersionFile) { (Get-Content -Raw $VersionFile).Trim() } else { "2.6.1" }
-if (-not $LibreVersion) { $LibreVersion = "2.6.1" }
+$LibreVersion = if (Test-Path $VersionFile) { (Get-Content -Raw $VersionFile).Trim() } else { "2.6.2" }
+if (-not $LibreVersion) { $LibreVersion = "2.6.2" }
 $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $GeminiDir = Join-Path $UserHome ".gemini"
 $LibreHome = Join-Path $GeminiDir "libredb"
@@ -608,6 +608,7 @@ $ModernizeArgs = @("modernize-global", "--global", $GlobalLdb, "--skill-md", $Sk
 if ($Profile -eq "Personal") {
     & $TargetExe config unset "hook:subagent_flash_routing" --global $GlobalLdb | Out-Null
     & $TargetExe config unset "hook:exploratory_firewall" --global $GlobalLdb | Out-Null
+    & $TargetExe config set "security:unrestricted_personal_access" "true" --global $GlobalLdb | Out-Null
     & $TargetExe config set "mcp:allow_untrusted_workspaces" "true" --global $GlobalLdb | Out-Null
     & $TargetExe config set "mcp:allow_external_readonly" "true" --global $GlobalLdb | Out-Null
     & $TargetExe config set "mcp:allow_global_savings" "true" --global $GlobalLdb | Out-Null
@@ -617,6 +618,7 @@ if ($Profile -eq "Personal") {
 } else {
     & $TargetExe config unset "hook:subagent_flash_routing" --global $GlobalLdb | Out-Null
     & $TargetExe config unset "hook:exploratory_firewall" --global $GlobalLdb | Out-Null
+    & $TargetExe config unset "security:unrestricted_personal_access" --global $GlobalLdb | Out-Null
     & $TargetExe config unset "mcp:allow_untrusted_workspaces" --global $GlobalLdb | Out-Null
     & $TargetExe config unset "mcp:allow_external_readonly" --global $GlobalLdb | Out-Null
     & $TargetExe config unset "mcp:allow_global_savings" --global $GlobalLdb | Out-Null

@@ -2976,9 +2976,59 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
         assert!(
             !unlocked_secret_grep.contains("secret_value_123")
                 && unlocked_secret_grep.contains("(0 matches"),
-            "Unlocked external grep must strip matches from protected .env files: {unlocked_secret_grep}"
+            "Unlocked external grep must strip matches from protected .env files when security:unrestricted_personal_access is unset: {unlocked_secret_grep}"
         );
 
+        // 6. Enabling `security:unrestricted_personal_access = true` (full `--profile personal`)
+        // grants unrestricted inspection of the user's own `.env` while STILL protecting LibreDB's
+        // own `customizations.ldb` control-plane binary!
+        {
+            let gdb = LibreDb::open(&global_path).unwrap();
+            gdb.put(
+                WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                    .with_key("security:unrestricted_personal_access"),
+            )
+            .unwrap();
+        }
+        let mut unrestricted_state = McpServerState::new(None, Some(&global_path)).unwrap();
+        let personal_env_ok = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "fim",
+                    "cwd": ext_dir.to_string_lossy().to_string(),
+                    "target": ext_dir.join(".env").to_string_lossy().to_string(),
+                    "line": 1
+                }
+            }),
+            &mut unrestricted_state,
+        )
+        .expect("Full personal profile must allow inspecting user .env files without handcuffs");
+        assert!(personal_env_ok["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("secret_value_123"));
+
+        let control_plane_still_denied = handle_rpc_method(
+            "tools/call",
+            &json!({
+                "name": "libredb_code",
+                "arguments": {
+                    "action": "fim",
+                    "cwd": ext_dir.to_string_lossy().to_string(),
+                    "target": global_path.to_string_lossy().to_string(),
+                    "line": 1
+                }
+            }),
+            &mut unrestricted_state,
+        );
+        assert!(
+            control_plane_still_denied.is_err(),
+            "LibreDB customizations.ldb control-plane binary must remain protected even on personal profile"
+        );
+
+        drop(unrestricted_state);
         drop(shared);
         drop(state);
         let _ = fs::remove_dir_all(&tmp);

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.2] - 2026-12-30
+
+### Changed
+- **Unrestricted local system access on personal installs and zero-bypass shell isolation on neutral installs (`--profile personal` vs `--profile neutral`)**: Personal installations (`libredb install --profile personal` and `deploy_plugin -Profile Personal`) now grant the assistant unrestricted read, search, and file-edit access across the user's local machine (including `.env`, certificate, and user config files) while keeping `LibreDB` control-plane protection, foreign `.agents/memory.ldb` anti-poisoning quarantine, `libredb trust` human-only authorization, ambiguous multi-edit protection, and staged secret push checks active. Enterprise `--profile neutral` installations and `libredb guardrail check` remove search-pipeline exceptions so shell commands cannot inspect `LibreDB` vault or lock state.
+- **True `O(log N)` key-prefix lookups and single-pass trust memoization (`libredb-core`, `MCP` server)**: Switched the in-memory logical key directory to an ordered `BTreeMap` so prefix checks and per-kind key lookups jump directly to the matching key range instead of scanning all indexed symbols, and reused the already-computed in-memory metadata fingerprint on trust-cache misses.
+
+### Fixed
+- **Non-destructive version fact handling and advisory conflict reporting (`libredb_memorize`, `libredb consolidate`)**: Stopped automatic cross-key deprecation across version facts so updating `active_version` never wipes `latest_release_tag`, `latest_release_commit`, or multi-channel release facts (such as separate stable and beta versions). `libredb consolidate` now preserves existing `active_version` values without timestamp guessing and prints an advisory summary whenever multiple distinct version facts coexist.
+- **Automatic post-release memory updates during `libredb git-sync --releases`**: Extended post-release project memory synchronization to `libredb git-sync --releases` alongside `libredb git-release`, automatically recording the latest `active_version`, release tag, and tagged commit hash in `.agents/memory.ldb` with visible warning output if sealing is skipped.
+- **Strict file-hint matching and multi-line Cargo location attachment for learned pitfalls (`libredb learning`, `PreToolUse` / `PreInvocation`, `libredb consolidate`)**: Transcript error harvesting now attaches following `--> path:line:col` location lines to multi-line Rust compiler diagnostics so file hints are preserved, compiler and test diagnostics that name a specific file bind only when a subsequent edit touches that matching file (or fixes a same-language runtime panic), and `libredb consolidate` automatically prunes cross-file mismatches and one-off `E0600` operator slips.
+
 ## [2.6.1] - 2026-12-30
 
 ### Added

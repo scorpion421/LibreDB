@@ -1128,7 +1128,15 @@ pub fn is_ambient_typo_pitfall(p: &LearnedPitfallEntry) -> bool {
     if let Some(code_lc) = p.error_code.as_deref().map(str::to_ascii_lowercase) {
         if matches!(
             code_lc.as_str(),
-            "e0425" | "e0412" | "e0422" | "e0433" | "e0599" | "e0609" | "e0061" | "e0308"
+            "e0425"
+                | "e0412"
+                | "e0422"
+                | "e0433"
+                | "e0599"
+                | "e0600"
+                | "e0609"
+                | "e0061"
+                | "e0308"
         ) {
             return true;
         }
@@ -1160,9 +1168,84 @@ pub fn is_ambient_typo_pitfall(p: &LearnedPitfallEntry) -> bool {
         || excerpt_lc.contains("assertion `left == right` failed")
 }
 
-/// Removes one-off auto-harvested compiler-typo pitfalls from `sys::error_pitfall_book` during
-/// explicit workspace consolidation (`libredb consolidate`), keeping recurring (`occurrences >= 2`),
-/// structural (`E0382`, borrow/lifetime/protocol), and explicitly taught pitfalls intact.
+fn code_language_family(path: &str) -> &str {
+    let ext = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("rs") {
+        "rust"
+    } else if matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+    ) {
+        "js_ts"
+    } else if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi") {
+        "python"
+    } else if matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hxx"
+    ) {
+        "c_cpp"
+    } else if matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "java" | "kt" | "kts" | "smali"
+    ) {
+        "jvm"
+    } else if matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "ps1" | "psm1" | "psd1"
+    ) {
+        "powershell"
+    } else if matches!(ext.to_ascii_lowercase().as_str(), "sh" | "bash" | "zsh") {
+        "shell"
+    } else {
+        ext
+    }
+}
+
+fn same_code_language_family(path_a: &str, path_b: &str) -> bool {
+    let fa = code_language_family(path_a);
+    let fb = code_language_family(path_b);
+    !fa.is_empty() && fa.eq_ignore_ascii_case(fb)
+}
+
+fn has_conflicting_error_file_hint(p: &LearnedPitfallEntry) -> bool {
+    let Some(rest) = p.directive.strip_prefix("Avoid repeat error (") else {
+        return false;
+    };
+    if p.affected_symbols.is_empty() || !p.affected_symbols.iter().all(|s| s.contains("::")) {
+        return false;
+    }
+    let excerpt = rest
+        .rfind(") in [")
+        .or_else(|| rest.rfind("): "))
+        .map(|idx| &rest[..idx])
+        .unwrap_or(rest);
+    let Some(hint) = extract_error_file_hint(excerpt) else {
+        return false;
+    };
+    let any_file_match = p.affected_symbols.iter().any(|sym| {
+        sym.split_once("::")
+            .is_some_and(|(file_part, _)| file_hint_matches(&hint, file_part))
+    });
+    if any_file_match {
+        return false;
+    }
+    let any_same_lang = p.affected_symbols.iter().any(|sym| {
+        sym.split_once("::")
+            .is_some_and(|(file_part, _)| same_code_language_family(&hint, file_part))
+    });
+    !any_same_lang || p.error_code.is_some()
+}
+
+/// Removes one-off auto-harvested compiler-typo pitfalls and false cross-file `file_hint` bindings
+/// from `sys::error_pitfall_book` during explicit workspace consolidation (`libredb consolidate`),
+/// keeping recurring (`occurrences >= 2`), structural (`E0382`, borrow/lifetime/protocol), and
+/// explicitly taught pitfalls intact.
 pub fn prune_one_off_typo_pitfalls(db: &LibreDb) -> Result<usize> {
     let mut purged = 0usize;
     db.transact_key(NodeKind::Generic, ERROR_PITFALL_BOOK_KEY, |existing| {
@@ -1173,7 +1256,8 @@ pub fn prune_one_off_typo_pitfalls(db: &LibreDb) -> Result<usize> {
             return Ok(None);
         };
         let before = book.pitfalls.len();
-        book.pitfalls.retain(|_, p| !is_ambient_typo_pitfall(p));
+        book.pitfalls
+            .retain(|_, p| !is_ambient_typo_pitfall(p) && !has_conflicting_error_file_hint(p));
         let dropped = before.saturating_sub(book.pitfalls.len());
         if dropped == 0 {
             return Ok(None);
@@ -2060,14 +2144,21 @@ fn bind_error_cues_for_edit(db: &LibreDb, ev: &EditEvidence) -> usize {
             if is_banal_syntax_error(&c.raw_excerpt) || is_non_causal_error_noise(&c.raw_excerpt) {
                 continue;
             }
-            let hint_ok = c
-                .file_hint
-                .as_deref()
-                .map(|h| {
-                    file_hint_matches(h, &ev.rel_path)
-                        || !tracked_files.iter().any(|tf| file_hint_matches(h, tf))
-                })
-                .unwrap_or(true);
+            // Strict file-hint binding: direct file match always qualifies; cross-file fallback
+            // (such as an unindexed integration test panicking while the fix lands in `src/lib.rs`)
+            // is permitted ONLY within the same language family when the hinted file is not
+            // another tracked workspace file AND either it is a runtime panic (`error_code == None`)
+            // or shares concrete identifier/anchor token overlap with the edited symbol.
+            let hint_ok = match c.file_hint.as_deref() {
+                None => true,
+                Some(h) if file_hint_matches(h, &ev.rel_path) => true,
+                Some(h) => {
+                    same_code_language_family(h, &ev.rel_path)
+                        && !tracked_files.iter().any(|tf| file_hint_matches(h, tf))
+                        && (c.error_code.is_none()
+                            || cue_error_token_overlap(&c, &touched_syms_lc, &anchor_tokens) > 0)
+                }
+            };
             // Guard B: unanchored cues require >= 1 non-error-code >= 3-char token matching
             // the edited file path, touched symbols, or edit/symbol anchors.
             let unanchored_ok = if c.file_hint.is_some() {

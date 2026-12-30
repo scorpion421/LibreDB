@@ -841,9 +841,78 @@ pub fn cmd_gitea_sync(
         let (synced, _) = publish_gitea_release_internal(&clean_root, None, &cfg, &target_remotes)?;
         if !synced.is_empty() {
             println!("  [OK] Synced Keep a Changelog releases: {}", synced.join(", "));
+            if let Some(latest_tag) = synced.last() {
+                sync_post_release_workspace_facts(&ldb, &clean_root, latest_tag);
+            }
         }
     }
     Ok(())
+}
+
+/// Deterministic post-release memory synchronization (zero LLM tokens): when the latest changelog
+/// release tag is published via either `git-sync --releases` or `git-release`, keeps
+/// `active_version`, `latest_release_tag`, and `latest_release_commit` up to date under
+/// `PreMutationSealGuard` without overwriting `active_version` on historical backfill tags.
+fn sync_post_release_workspace_facts(ldb: &LibreDb, clean_root: &Path, latest_tag: &str) {
+    let mem_ldb = clean_root.join(".agents").join("memory.ldb");
+    if !mem_ldb.is_file() || !crate::security::is_workspace_memory_trusted(Some(ldb), clean_root) {
+        return;
+    }
+    let changelog_path = clean_root.join("CHANGELOG.md");
+    if let Ok(entries) = parse_keep_a_changelog(&changelog_path) {
+        if let Some(top) = entries.first() {
+            if top.tag != latest_tag {
+                return;
+            }
+        }
+    }
+    let commit_short = resolve_git_tag_commit(clean_root, latest_tag)
+        .map(|full| full[..full.len().min(7)].to_owned())
+        .or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "--short", "HEAD"])
+                .current_dir(clean_root)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let seal_guard = match crate::security::PreMutationSealGuard::verify_before_write(
+        Some(ldb),
+        &mem_ldb,
+    ) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("  [WARN] Post-release memory sync skipped (seal check): {e}");
+            return;
+        }
+    };
+    let pdb = match libredb_core::LibreDb::open(&mem_ldb) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("  [WARN] Post-release memory sync skipped (open): {e}");
+            return;
+        }
+    };
+    let clean_ver = latest_tag
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    let mut spec = libredb_cognitive::AtomicBatchSpec::default();
+    spec.facts.push(("active_version".to_owned(), clean_ver));
+    spec.facts
+        .push(("latest_release_tag".to_owned(), latest_tag.to_owned()));
+    if let Some(sha) = commit_short {
+        spec.facts.push(("latest_release_commit".to_owned(), sha));
+    }
+    if let Err(e) = libredb_cognitive::execute_atomic_batch(&pdb, &spec) {
+        eprintln!("  [WARN] Post-release memory sync failed during commit: {e}");
+        return;
+    }
+    if let Err(e) = seal_guard.reseal_after_write(Some(ldb), &pdb) {
+        eprintln!("  [WARN] Post-release memory sync failed during reseal: {e}");
+    }
 }
 
 pub fn cmd_gitea_release(
@@ -883,46 +952,8 @@ pub fn cmd_gitea_release(
                 cfg.url
             );
         }
-        // Deterministic post-release memory synchronization (zero LLM tokens): if this workspace
-        // already has a trusted `.agents/memory.ldb`, keep `active_version`, `latest_release_tag`,
-        // and `latest_release_commit` automatically up to date under `PreMutationSealGuard`.
         if let Some(latest_tag) = synced.last() {
-            let mem_ldb = clean_root.join(".agents").join("memory.ldb");
-            if mem_ldb.is_file()
-                && crate::security::is_workspace_memory_trusted(Some(&ldb), &clean_root)
-            {
-                let head_short = Command::new("git")
-                    .args(["rev-parse", "--short", "HEAD"])
-                    .current_dir(&clean_root)
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                if let Ok(seal_guard) =
-                    crate::security::PreMutationSealGuard::verify_before_write(
-                        Some(&ldb),
-                        &mem_ldb,
-                    )
-                {
-                    if let Ok(pdb) = libredb_core::LibreDb::open(&mem_ldb) {
-                        let clean_ver = latest_tag
-                            .trim()
-                            .trim_start_matches(['v', 'V'])
-                            .to_owned();
-                        let mut spec = libredb_cognitive::AtomicBatchSpec::default();
-                        spec.facts.push(("active_version".to_owned(), clean_ver));
-                        spec.facts
-                            .push(("latest_release_tag".to_owned(), latest_tag.clone()));
-                        if let Some(sha) = head_short {
-                            spec.facts.push(("latest_release_commit".to_owned(), sha));
-                        }
-                        if libredb_cognitive::execute_atomic_batch(&pdb, &spec).is_ok() {
-                            let _ = seal_guard.reseal_after_write(Some(&ldb), &pdb);
-                        }
-                    }
-                }
-            }
+            sync_post_release_workspace_facts(&ldb, &clean_root, latest_tag);
         }
     }
     Ok(())

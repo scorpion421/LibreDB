@@ -423,10 +423,23 @@ pub(crate) fn is_mcp_untrusted_workspaces_allowed(gdb: &LibreDb) -> bool {
 
 /// Returns true if the host explicitly enabled `mcp:allow_external_readonly = true` (enabled on
 /// `--profile personal`, disabled on `--profile neutral`), allowing strictly read-only MCP code
-/// inspection (`skeleton`, `fim`, `grep`) of external dependency/SDK source directories while
-/// still enforcing `check_mcp_read_path_policy` for credentials, `.env`, and control-plane files.
+/// inspection (`skeleton`, `fim`, `grep`) of external dependency/SDK source directories.
 pub(crate) fn is_mcp_external_readonly_allowed(gdb: &LibreDb) -> bool {
     load_bool_config(Some(gdb), None, "mcp:allow_external_readonly", false)
+}
+
+/// Returns true if the user enabled `security:unrestricted_personal_access = true` (enabled on
+/// `--profile personal`, unset/false on `--profile neutral`), lifting local credential/dotenv/shell
+/// inspection handcuffs on the user's own systems while preserving LibreDB control-plane integrity,
+/// foreign `.agents/memory.ldb` anti-poisoning quarantine, `no-agent-self-trust`, `multi_edit_guard`,
+/// and `git-sync` remote secret push protection.
+pub(crate) fn is_unrestricted_personal_access(gdb_opt: Option<&LibreDb>) -> bool {
+    load_bool_config(
+        gdb_opt,
+        None,
+        "security:unrestricted_personal_access",
+        false,
+    )
 }
 
 /// Returns true if `ws_root` is authorized for `libredb-mcp` workspace operations according to

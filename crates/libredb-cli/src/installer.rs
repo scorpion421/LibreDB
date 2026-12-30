@@ -1312,6 +1312,10 @@ pub fn execute_install_command(opts: &InstallOptions) -> Result<InstallReport, S
     if profile == InstallProfile::Personal {
         let _ = gdb.put(
             WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                .with_key("security:unrestricted_personal_access"),
+        );
+        let _ = gdb.put(
+            WriteRequest::new(NodeKind::Config, b"true".to_vec())
                 .with_key("mcp:allow_untrusted_workspaces"),
         );
         let _ = gdb.put(
@@ -1334,6 +1338,7 @@ pub fn execute_install_command(opts: &InstallOptions) -> Result<InstallReport, S
                 .with_key("git:author_email"),
         );
     } else {
+        let _ = gdb.deprecate_key(NodeKind::Config, "security:unrestricted_personal_access");
         let _ = gdb.deprecate_key(NodeKind::Config, "mcp:allow_untrusted_workspaces");
         let _ = gdb.deprecate_key(NodeKind::Config, "mcp:allow_external_readonly");
         let _ = gdb.deprecate_key(NodeKind::Config, "mcp:allow_global_savings");

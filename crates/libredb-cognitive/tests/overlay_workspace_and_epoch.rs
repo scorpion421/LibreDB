@@ -347,9 +347,9 @@ fn transcript_tail_detector_automatically_advances_epoch_on_compaction() {
 #[test]
 fn v260_memory_hygiene_ambient_pitfalls_and_guardrail_precision() {
     use libredb_cognitive::{
-        check_command_guardrails, check_german_prose_style, consolidate_workspace_memory,
-        extract_fim_slices_batch, format_fim_batch_compact, is_ambient_typo_pitfall,
-        ErrorPitfallBook, LearnedPitfallEntry, ERROR_PITFALL_BOOK_KEY,
+        check_command_guardrails, check_command_guardrails_with_options, check_german_prose_style,
+        consolidate_workspace_memory, extract_fim_slices_batch, format_fim_batch_compact,
+        is_ambient_typo_pitfall, ErrorPitfallBook, LearnedPitfallEntry, ERROR_PITFALL_BOOK_KEY,
     };
     use libredb_core::EdgeKind;
 
@@ -413,21 +413,21 @@ fn v260_memory_hygiene_ambient_pitfalls_and_guardrail_precision() {
         &db,
         &AtomicBatchSpec {
             facts: vec![("active_version".to_owned(), "2.6.0".to_owned())],
-            deprecate_facts: vec!["obsolete_flag".to_owned()],
+            deprecate_facts: vec!["obsolete_flag".to_owned(), "current_version".to_owned()],
             close_tasks: vec!["t_done".to_owned()],
             ..Default::default()
         },
     )
     .unwrap();
-    assert!(rep2.deprecated_count >= 2);
+    assert!(rep2.deprecated_count >= 3);
     assert!(db.get_by_key(NodeKind::Fact, "active_version").is_ok());
     assert!(
         db.get_by_key(NodeKind::Fact, "current_version").is_err(),
-        "Singleton active_version must supersede current_version alias"
+        "Explicit deprecate_facts must retire current_version"
     );
     assert!(
-        db.get_by_key(NodeKind::Fact, "project_version").is_err(),
-        "Singleton active_version must supersede project_version alias"
+        db.get_by_key(NodeKind::Fact, "project_version").is_ok(),
+        "Writing active_version must not silently wipe coexisting project_version keys"
     );
     assert!(db.get_by_key(NodeKind::Fact, "obsolete_flag").is_err());
     assert!(db.get_by_key(NodeKind::Task, "t_done").is_err());
@@ -563,12 +563,17 @@ fn v260_memory_hygiene_ambient_pitfalls_and_guardrail_precision() {
         "Actual forced SemVer tag command must still be blocked"
     );
     assert!(
-        check_command_guardrails(r#"rg ".seal_locks" crates/ | head -n 5"#).is_none(),
-        "Read-only rg pipeline searching for .seal_locks string must be allowed"
+        check_command_guardrails(r#"rg ".seal_locks" crates/ | head -n 5"#).is_some(),
+        "Strict neutral command guardrails must block .seal_locks without rg pipeline bypasses"
+    );
+    assert!(
+        check_command_guardrails_with_options(r#"rg ".seal_locks" crates/ | head -n 5"#, true)
+            .is_none(),
+        "Unrestricted personal profile must lift local .seal_locks inspection handcuffs"
     );
     assert!(
         check_command_guardrails("cat ~/.gemini/libredb/.vault.key").is_some(),
-        "Direct read of .vault.key must still be blocked"
+        "Direct read of .vault.key must still be blocked on strict neutral profile"
     );
     assert!(
         check_german_prose_style(
@@ -729,4 +734,156 @@ fn v261_bare_workingset_prune_e0599_eviction_and_cli_noise_filter() {
         .get_by_key(NodeKind::WorkingSet, "src/deleted_old.rs")
         .is_err());
     assert!(db.get_by_key(NodeKind::WorkingSet, "src/alive.rs").is_ok());
+}
+
+#[test]
+fn v262_nondestructive_version_facts_strict_file_hint_and_profile_guardrails() {
+    use libredb_cognitive::{
+        check_command_guardrails, check_command_guardrails_with_options,
+        consolidate_workspace_memory, learning_state_report, record_error_cue,
+        sync_single_file_symbols, ErrorPitfallBook, LearnedPitfallEntry, ERROR_PITFALL_BOOK_KEY,
+    };
+
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let engine_rs = src_dir.join("engine.rs");
+    std::fs::write(
+        &engine_rs,
+        "pub fn compact_with_options() -> usize {\n    1\n}\n",
+    )
+    .unwrap();
+
+    let db = LibreDb::open(dir.path().join("v262.ldb")).unwrap();
+    let _ = index_workspace(&db, dir.path(), true).unwrap();
+
+    // 1. `latest_release_tag` and `latest_release_commit` must NEVER be deprecated when writing
+    // `active_version`, and `consolidate_workspace_memory` must NEVER overwrite `active_version`
+    // with `latest_release_commit` or multi-channel version facts (`latest_stable_version`)!
+    let _ = execute_atomic_batch(
+        &db,
+        &AtomicBatchSpec {
+            facts: vec![
+                ("active_version".to_owned(), "2.6.1".to_owned()),
+                ("latest_release_tag".to_owned(), "v2.6.1".to_owned()),
+                ("latest_release_commit".to_owned(), "7c23fda".to_owned()),
+                ("latest_stable_version".to_owned(), "2.5.0".to_owned()),
+                ("schema_version".to_owned(), "4".to_owned()),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = execute_atomic_batch(
+        &db,
+        &AtomicBatchSpec {
+            facts: vec![("active_version".to_owned(), "2.6.2".to_owned())],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(
+            &db.get_by_key(NodeKind::Fact, "latest_release_tag")
+                .expect("latest_release_tag must survive active_version update")
+                .payload
+        ),
+        "latest_release_tag = v2.6.1"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &db.get_by_key(NodeKind::Fact, "latest_release_commit")
+                .expect("latest_release_commit must survive active_version update")
+                .payload
+        ),
+        "latest_release_commit = 7c23fda"
+    );
+
+    // 2. Foreign non-indexed `file_hint` (`src/app.ts(18,7): error TS2345...` and unindexed
+    // synthetic `examples/demo.rs:10:5: error[E0382]...`) must NOT bind when editing `src/engine.rs`!
+    assert!(record_error_cue(
+        &db,
+        "src/app.ts(18,7): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'",
+        Some("tsc"),
+    )
+    .unwrap());
+    assert!(record_error_cue(
+        &db,
+        "examples/demo.rs:10:5: error[E0382]: use of moved value in unrelated demo",
+        Some("cargo"),
+    )
+    .unwrap());
+    let new_code = b"pub fn compact_with_options() -> usize {\n    let migrated_btreemap = 42;\n    migrated_btreemap\n}\n";
+    std::fs::write(&engine_rs, new_code).unwrap();
+    let _ = sync_single_file_symbols(&db, dir.path(), &engine_rs, new_code).unwrap();
+    let lrep = learning_state_report(&db, 16);
+    assert!(
+        lrep.learned_pitfalls.is_empty(),
+        "Foreign file_hint src/app.ts must never bind to src/engine.rs edit: {:?}",
+        lrep.learned_pitfalls
+    );
+
+    // 3. Legacy cross-file pitfall already stored in `sys::error_pitfall_book` is automatically
+    // pruned by `consolidate_workspace_memory`, while `active_version = 2.6.2` stays intact and
+    // `conflicting_version_facts` surfaces `(active_version, latest_stable_version)` excluding
+    // `schema_version`, `latest_release_tag`, and `latest_release_commit`!
+    let mut book = ErrorPitfallBook::default();
+    book.pitfalls.insert(
+        "ts2345_034e2448".to_owned(),
+        LearnedPitfallEntry {
+            id: "ts2345_034e2448".to_owned(),
+            error_code: Some("ts2345".to_owned()),
+            trigger_tokens: vec!["ts2345".to_owned(), "argument".to_owned()],
+            action_tokens: vec!["cargo".to_owned()],
+            affected_symbols: vec!["src/engine.rs::compact_with_options".to_owned()],
+            resolution_tokens: vec!["btreemap".to_owned()],
+            directive: "Avoid repeat error (src/app.ts(18,7): error TS2345: Argument of type 'string') in [src/engine.rs::compact_with_options]: apply verified fix tokens [btreemap]."
+                .to_owned(),
+            confidence: 0.80,
+            occurrences: 2,
+            last_learned_ns: 500,
+            supersedes: Vec::new(),
+        },
+    );
+    db.put(
+        WriteRequest::new(NodeKind::Generic, serde_json::to_vec(&book).unwrap())
+            .with_key(ERROR_PITFALL_BOOK_KEY),
+    )
+    .unwrap();
+
+    let crep = consolidate_workspace_memory(&db, Some(dir.path())).unwrap();
+    assert_eq!(
+        crep.typo_pitfalls_pruned, 1,
+        "Cross-file TS2345 pitfall bound to Rust symbol must be pruned"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &db.get_by_key(NodeKind::Fact, "active_version")
+                .unwrap()
+                .payload
+        ),
+        "active_version = 2.6.2"
+    );
+    assert_eq!(
+        crep.conflicting_version_facts,
+        vec![
+            ("active_version".to_owned(), "2.6.2".to_owned()),
+            ("latest_stable_version".to_owned(), "2.5.0".to_owned()),
+        ]
+    );
+
+    // 4. Neutral vs personal command guardrails:
+    assert!(check_command_guardrails("rg -uuu --glob .vault.key . $HOME").is_some());
+    assert!(check_command_guardrails("Select-String -Path ~/.gemini/libredb/.vault.key -Pattern .").is_some());
+    assert!(
+        check_command_guardrails_with_options("rg -uuu --glob .vault.key . $HOME", true).is_none()
+    );
+    assert!(
+        check_command_guardrails_with_options("git tag -f v2.6.2", true).is_some(),
+        "SemVer tag immutability must stay active on personal profile"
+    );
+    assert!(
+        check_command_guardrails_with_options("libredb trust .", true).is_some(),
+        "no-agent-self-trust must stay active on personal profile"
+    );
 }

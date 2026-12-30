@@ -18,8 +18,8 @@ pub mod workspace;
 
 pub use guardrail::{
     audit_workspace_guardrails, audit_workspace_guardrails_with_prefixes,
-    check_command_guardrails, check_german_prose_style, check_text_guardrails,
-    check_text_guardrails_with_mode, check_text_guardrails_with_options,
+    check_command_guardrails, check_command_guardrails_with_options, check_german_prose_style,
+    check_text_guardrails, check_text_guardrails_with_mode, check_text_guardrails_with_options,
     is_prose_style_target_file, is_sensitive_staged_file, is_synthetic_test_fixture_path,
     is_test_or_scratch_path, GuardrailAuditReport, GuardrailViolation,
 };

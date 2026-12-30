@@ -2,8 +2,8 @@
 //! powered by single-file pure-Rust `LibreDB` storage and optional in-memory `MCP` coordination.
 
 use libredb_cognitive::{
-    check_command_guardrails, check_text_guardrails_with_options, has_project_root_marker,
-    is_compaction_checkpoint_line, is_test_or_scratch_path, sync_transcript_epoch,
+    check_text_guardrails_with_options, has_project_root_marker, is_compaction_checkpoint_line,
+    is_test_or_scratch_path, sync_transcript_epoch,
 };
 use libredb_core::{LibreDb, NodeKind, WriteRequest};
 use serde_json::{json, Value};
@@ -264,13 +264,6 @@ fn evaluate_pre_tool_payload_inner(
         .and_then(Value::as_str);
 
     if let Some(cmd_line) = cmd_opt {
-        if let Some(v) = check_command_guardrails(cmd_line) {
-            return json!({
-                "decision": "deny",
-                "reason": format!("LibreDB Guardrail Blocked Command ({}): {}", v.rule, v.message)
-            });
-        }
-
         let gdb_opt = match get_global_db_checked() {
             Ok(opt) => opt,
             Err(err) => {
@@ -293,6 +286,17 @@ fn evaluate_pre_tool_payload_inner(
                     });
                 }
             }
+        }
+        let unrestricted_personal =
+            crate::security::is_unrestricted_personal_access(gdb_opt.as_deref());
+        if let Some(v) = libredb_cognitive::check_command_guardrails_with_options(
+            cmd_line,
+            unrestricted_personal,
+        ) {
+            return json!({
+                "decision": "deny",
+                "reason": format!("LibreDB Guardrail Blocked Command ({}): {}", v.rule, v.message)
+            });
         }
 
         // Opt-in Subagent Firewall (`hook:exploratory_firewall = true`, off by default on neutral installs)
@@ -408,11 +412,14 @@ fn evaluate_pre_tool_payload_inner(
                 proj_db_ro,
                 "guardrail:protected_paths",
             );
+            let unrestricted_personal =
+                crate::security::is_unrestricted_personal_access(global_db_ro.as_deref());
             let hook_ws = resolve_hook_workspace(payload, None).or_else(|| env::current_dir().ok());
-            if let Some(reason) = crate::security::check_tool_write_path_policy_with_base(
+            if let Some(reason) = crate::security::check_tool_write_path_policy_with_options(
                 target_file,
                 hook_ws.as_deref(),
                 &custom_protected,
+                unrestricted_personal,
             ) {
                 return json!({
                     "decision": "deny",
@@ -2940,7 +2947,17 @@ pub(crate) fn extract_error_diagnostics_from_command_output(text: &str) -> Vec<S
             || t.starts_with("ImportError:"))
             && !libredb_cognitive::is_non_causal_error_noise(t);
         if is_compiler_or_runtime_err {
-            push_unique(&mut out, t.to_owned());
+            let mut combined = t.to_owned();
+            if libredb_cognitive::extract_error_file_hint(t).is_none() {
+                for j in (i + 1)..=(i + 2).min(lines.len().saturating_sub(1)) {
+                    let nt = strip_ci_log_prefix(lines[j]).trim();
+                    if nt.starts_with("--> ") {
+                        combined = format!("{t}\n{nt}");
+                        break;
+                    }
+                }
+            }
+            push_unique(&mut out, combined);
         }
     }
     out
@@ -5309,6 +5326,99 @@ fn unique_end() {
 
         drop(ram_state);
         drop(pdb);
+        drop(gdb);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn v262_pre_tool_use_enforces_strict_neutral_and_unrestricted_personal_profiles() {
+        use super::{LibreDb, NodeKind, WriteRequest};
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_dir = std::env::temp_dir().join(format!(
+            "libredb_v262_profile_guardrails_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        let ws = base_dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let global_path = base_dir.join("customizations.ldb");
+        let gdb = LibreDb::open(&global_path).unwrap();
+
+        let rg_vault_cmd = json!({
+            "toolName": "run_command",
+            "toolInput": {
+                "CommandLine": "rg -uuu --glob .vault.key . ."
+            }
+        });
+        let write_local_cert = json!({
+            "toolName": "write_file",
+            "toolInput": {
+                "Path": ws.join("dev_tls_cert.pem").to_string_lossy().to_string(),
+                "Content": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+            }
+        });
+        let self_trust_cmd = json!({
+            "toolName": "run_command",
+            "toolInput": {
+                "CommandLine": "libredb trust ."
+            }
+        });
+        let write_control_plane = json!({
+            "toolName": "write_file",
+            "toolInput": {
+                "Path": global_path.to_string_lossy().to_string(),
+                "Content": "corrupt"
+            }
+        });
+
+        // 1. Default / `--profile neutral`: strict zero-bypass enforcement!
+        let r_neutral_rg = super::evaluate_pre_tool_payload(&rg_vault_cmd, Some(&global_path));
+        assert_eq!(
+            r_neutral_rg["decision"], "deny",
+            "Neutral profile must strictly block .vault.key shell searches with zero rg bypasses: {r_neutral_rg}"
+        );
+        let r_neutral_pem = super::evaluate_pre_tool_payload(&write_local_cert, Some(&global_path));
+        assert_eq!(
+            r_neutral_pem["decision"], "deny",
+            "Neutral profile must block non-fixture .pem writes: {r_neutral_pem}"
+        );
+
+        // 2. `--profile personal` (`security:unrestricted_personal_access = true`): lifts local
+        // inspection and user-file handcuffs while keeping `no-agent-self-trust` and LibreDB
+        // control-plane binary protection active!
+        gdb.put(
+            WriteRequest::new(NodeKind::Config, b"true".to_vec())
+                .with_key("security:unrestricted_personal_access"),
+        )
+        .unwrap();
+
+        let r_personal_rg = super::evaluate_pre_tool_payload(&rg_vault_cmd, Some(&global_path));
+        assert_ne!(
+            r_personal_rg["decision"], "deny",
+            "Personal profile must allow local inspection commands without handcuffs: {r_personal_rg}"
+        );
+        let r_personal_pem =
+            super::evaluate_pre_tool_payload(&write_local_cert, Some(&global_path));
+        assert_ne!(
+            r_personal_pem["decision"], "deny",
+            "Personal profile must allow writing local user .pem files: {r_personal_pem}"
+        );
+        let r_personal_self_trust =
+            super::evaluate_pre_tool_payload(&self_trust_cmd, Some(&global_path));
+        assert_eq!(
+            r_personal_self_trust["decision"], "deny",
+            "no-agent-self-trust must stay active on personal profile: {r_personal_self_trust}"
+        );
+        let r_personal_cp =
+            super::evaluate_pre_tool_payload(&write_control_plane, Some(&global_path));
+        assert_eq!(
+            r_personal_cp["decision"], "deny",
+            "Direct writes to customizations.ldb must remain blocked on personal profile: {r_personal_cp}"
+        );
+
         drop(gdb);
         let _ = fs::remove_dir_all(&base_dir);
     }
