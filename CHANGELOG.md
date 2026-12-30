@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.1] - 2026-12-30
+
+### Added
+- **Zero-token UI hygiene notice for legacy snapshot accumulation (`PreInvocation` hook)**: Emits a one-time inline UI notice (`metadata.user_markdown` with an empty model message) on initial session start whenever an older workspace still holds more than ten unpruned snapshots, prompting a `libredb consolidate` run with zero LLM token overhead and zero prompt-cache impact.
+
+### Fixed
+- **Eliminated duplicate pre-compaction reminders after mid-epoch memory writes (`PreInvocation` hook)**: Preserves the per-epoch pre-compaction reminder state and initial epoch node baseline across mid-epoch re-hydrations (such as after `libredb_memorize`, `consolidate`, or workspace switches) so `[LibreDB Pre-Compact]` fires at most once per compaction epoch and rearms cleanly on the next `/compact`.
+- **Strict version-series deduplication in startup context (`PreInvocation` hook)**: Tracks versioned fact and decision series (`bench_v*` and `v<digits>_*`) consistently across both `BM25` relevance matches and recency slots without backfilling older release entries, keeping startup hydration focused on active architectural decisions while saving ~100 tokens per epoch.
+- **Consistent style-line deduplication over `MCP` `IPC` (`PreInvocation` hook)**: Detects the standard user `customizations.ldb` path across both direct CLI hooks and `mcp-serve --global` `IPC` callbacks so personal installations with `AGENTS.md` active never duplicate the 36-token style summary.
+- **Broader typo-noise filtering and durable pitfall retention (`libredb learning`, `libredb consolidate`)**: Filters CLI argument mistakes, wrong working-directory errors, and unused-mutability messages at Stage 1, includes one-off `E0599`, `E0061`, and `E0308` compiler slips in ambient `fim`/`impact` suppression and `consolidate` cleanup, and evicts transient one-off typos before durable structural or recurring pitfalls when the 128-entry pitfall book reaches capacity.
+- **Lock-free external read-only `grep` (`--profile personal`, `MCP` `libredb_code`)**: Executes read-only `grep` scans over external SDK and dependency folders outside the global `MCP` server mutex so large external searches never block concurrent lifecycle hooks while still stripping matches from `.env` and protected credential paths.
+- **Orphaned bare-path `WorkingSet` cleanup and unprefixed task closure (`libredb consolidate`, `libredb_memorize`)**: Recognizes bare workspace-relative file edit counters written by `PreToolUse` when pruning deleted or renamed files during `libredb consolidate`, and supports closing both `task::`-prefixed and unprefixed CLI task keys via `close_tasks`.
+
 ## [2.6.0] - 2026-12-30
 
 ### Added

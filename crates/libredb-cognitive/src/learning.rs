@@ -431,12 +431,19 @@ const NON_CAUSAL_ERROR_NOISE_PATTERNS: &[&str] = &[
     "--help' for more",
     "node id ",
     " not found in skill ",
+    "os error 2)",
+    "os error 3)",
     "os error 5",
     "os error 32",
     "access is denied",
     "zugriff verweigert",
     "being used by another process",
     "der prozess kann nicht auf die datei zugreifen",
+    "das system kann den angegebenen pfad nicht finden",
+    "system cannot find the path specified",
+    "unexpected argument ",
+    "could not find `cargo.toml`",
+    "could not find cargo.toml",
 ];
 
 const DEAD_CODE_NOISE_PATTERNS: &[&str] = &[
@@ -446,6 +453,7 @@ const DEAD_CODE_NOISE_PATTERNS: &[&str] = &[
     "unused import",
     "unused variable",
     "unused_mut",
+    "does not need to be mutable",
     "dead_code",
     "warning: ",
 ];
@@ -1120,7 +1128,7 @@ pub fn is_ambient_typo_pitfall(p: &LearnedPitfallEntry) -> bool {
     if let Some(code_lc) = p.error_code.as_deref().map(str::to_ascii_lowercase) {
         if matches!(
             code_lc.as_str(),
-            "e0425" | "e0412" | "e0422" | "e0433" | "e0609"
+            "e0425" | "e0412" | "e0422" | "e0433" | "e0599" | "e0609" | "e0061" | "e0308"
         ) {
             return true;
         }
@@ -1138,6 +1146,15 @@ pub fn is_ambient_typo_pitfall(p: &LearnedPitfallEntry) -> bool {
         || excerpt_lc.contains("cannot find function")
         || excerpt_lc.contains("cannot find name")
         || excerpt_lc.contains("no field ")
+        || excerpt_lc.contains("no method named ")
+        || excerpt_lc.contains("this function takes ")
+        || excerpt_lc.contains("mismatched types")
+        || excerpt_lc.contains("unexpected argument ")
+        || excerpt_lc.contains("could not find `cargo.toml`")
+        || excerpt_lc.contains("could not find cargo.toml")
+        || excerpt_lc.contains("does not need to be mutable")
+        || excerpt_lc.contains("das system kann den angegebenen pfad nicht finden")
+        || excerpt_lc.contains("os error 3")
         || excerpt_lc.contains("nameerror:")
         || excerpt_lc.contains("assertion failed:")
         || excerpt_lc.contains("assertion `left == right` failed")
@@ -1192,9 +1209,18 @@ fn evict_pitfall_book_overflow(book: &mut ErrorPitfallBook) {
             .pitfalls
             .iter()
             .min_by(|a, b| {
-                a.1.confidence
-                    .partial_cmp(&b.1.confidence)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                // Always evict one-off ambient typos (`false < true`) before structural or
+                // recurring pitfalls so transient compiler typos never displace durable lessons.
+                let a_durable = !is_ambient_typo_pitfall(a.1);
+                let b_durable = !is_ambient_typo_pitfall(b.1);
+                a_durable
+                    .cmp(&b_durable)
+                    .then_with(|| (a.1.occurrences >= 2).cmp(&(b.1.occurrences >= 2)))
+                    .then_with(|| {
+                        a.1.confidence
+                            .partial_cmp(&b.1.confidence)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                     .then_with(|| a.1.last_learned_ns.cmp(&b.1.last_learned_ns))
                     .then_with(|| a.0.cmp(b.0))
             })

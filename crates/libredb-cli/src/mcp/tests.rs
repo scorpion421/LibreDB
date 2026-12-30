@@ -2946,7 +2946,40 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
             "External read-only mode must STILL strictly block .env files"
         );
 
-        drop(personal_state);
+        // 5. External read-only `grep` executes through `try_dispatch_heavy_tool_unlocked` (releasing
+        // `shared_state` lock during scan) while stripping `.env` secrets from matches!
+        let shared = parking_lot::Mutex::new(personal_state);
+        let unlocked_grep = crate::mcp::tools::try_dispatch_heavy_tool_unlocked(
+            "libredb_code",
+            &json!({
+                "action": "grep",
+                "cwd": ext_dir.to_string_lossy().to_string(),
+                "target": "external_sdk_helper"
+            }),
+            &shared,
+        )
+        .expect("External read-only grep must take the unlocked heavy-tool fast path")
+        .expect("Unlocked external read-only grep must succeed");
+        assert!(unlocked_grep.contains("external_sdk_helper"));
+
+        let unlocked_secret_grep = crate::mcp::tools::try_dispatch_heavy_tool_unlocked(
+            "libredb_code",
+            &json!({
+                "action": "grep",
+                "cwd": ext_dir.to_string_lossy().to_string(),
+                "target": "API_KEY"
+            }),
+            &shared,
+        )
+        .expect("External read-only grep must take the unlocked heavy-tool fast path")
+        .expect("Unlocked external read-only grep must return clean filtered report");
+        assert!(
+            !unlocked_secret_grep.contains("secret_value_123")
+                && unlocked_secret_grep.contains("(0 matches"),
+            "Unlocked external grep must strip matches from protected .env files: {unlocked_secret_grep}"
+        );
+
+        drop(shared);
         drop(state);
         let _ = fs::remove_dir_all(&tmp);
     }

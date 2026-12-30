@@ -467,71 +467,122 @@ fn try_external_readonly_code_action(
             };
             Some(Ok(rendered))
         }
-        "grep" => {
-            let root_raw = base_dir_opt
-                .as_deref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .or_else(|| {
-                    args.get("subpath")
-                        .and_then(Value::as_str)
-                        .or_else(|| files_arr.first().map(String::as_str))
-                        .map(ToOwned::to_owned)
-                })?;
-            let ext_root = match resolve_ext(&root_raw) {
-                Ok(p) => p,
-                Err(e) => return Some(Err(e.into())),
-            };
-            if !ext_root.is_dir() {
-                return None;
-            }
-            let pattern = target_opt.or(sym)?;
-            let ext_list: Vec<String> = args
-                .get("extensions")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let opts = WorkspaceGrepOptions {
-                fixed_strings: args.get("fixed_strings").and_then(Value::as_bool).unwrap_or(false),
-                ignore_case: args.get("ignore_case").and_then(Value::as_bool).unwrap_or(false),
-                word_boundary: args.get("word_boundary").and_then(Value::as_bool).unwrap_or(false),
-                max_matches: args.get("max_matches").and_then(Value::as_u64).unwrap_or(80) as usize,
-                context_lines: args.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
-                extensions: ext_list,
-                include_symbols: false,
-            };
-            let mut report = match grep_workspace(&ext_root, None, pattern, None, &opts) {
-                Ok(r) => r,
-                Err(e) => return Some(Err(e.into())),
-            };
-            let prev_len = report.matches.len();
-            report.matches.retain(|m| {
-                let rp = ext_root.join(&m.file_path);
-                !is_forbidden_external_readonly_path(&rp)
-                    && crate::security::check_mcp_read_path_policy(&rp, &protected).is_none()
-            });
-            if report.matches.len() != prev_len {
-                let uniq: std::collections::HashSet<&str> =
-                    report.matches.iter().map(|m| m.file_path.as_str()).collect();
-                report.files_matched = uniq.len();
-                report.total_matches = report.matches.len();
-            }
-            let rendered = if want_json {
-                match serde_json::to_string_pretty(&report) {
-                    Ok(s) => s,
-                    Err(e) => return Some(Err(e.into())),
-                }
-            } else {
-                format_grep_report_compact(&report)
-            };
-            Some(Ok(rendered))
-        }
+        "grep" => run_external_readonly_grep_unlocked(
+            args,
+            raw_cwd_arg,
+            target_opt,
+            files_arr,
+            sym,
+            want_json,
+            &protected,
+        ),
         _ => None,
     }
+}
+
+/// Lock-free external read-only `grep` helper usable both after releasing `shared_state` in
+/// `try_dispatch_heavy_tool_unlocked` and from direct `dispatch_tool` calls.
+#[allow(clippy::too_many_arguments)]
+fn run_external_readonly_grep_unlocked(
+    args: &Value,
+    raw_cwd_arg: Option<&str>,
+    target_opt: Option<&str>,
+    files_arr: &[String],
+    sym: Option<&str>,
+    want_json: bool,
+    protected: &[String],
+) -> Option<Result<String, Box<dyn std::error::Error>>> {
+    let base_dir_opt: Option<PathBuf> = raw_cwd_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let resolve_ext = |raw_p: &str| -> Result<PathBuf, String> {
+        let p = Path::new(raw_p.trim());
+        let joined = if p.is_relative() {
+            let Some(ref base) = base_dir_opt else {
+                return Err(
+                    "External read-only MCP access requires an absolute path or explicit 'cwd'"
+                        .to_owned(),
+                );
+            };
+            base.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        let canon = crate::security::canonicalize_with_missing_tail(&joined).unwrap_or(joined);
+        if is_forbidden_external_readonly_path(&canon) {
+            return Err(format!(
+                "LibreDB MCP access denied for restricted system/control-plane path: {}",
+                p.display()
+            ));
+        }
+        if let Some(err) = crate::security::check_mcp_read_path_policy(&canon, protected) {
+            return Err(err);
+        }
+        Ok(canon)
+    };
+
+    let root_raw = base_dir_opt
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| {
+            args.get("subpath")
+                .and_then(Value::as_str)
+                .or_else(|| files_arr.first().map(String::as_str))
+                .map(ToOwned::to_owned)
+        })?;
+    let ext_root = match resolve_ext(&root_raw) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e.into())),
+    };
+    if !ext_root.is_dir() {
+        return None;
+    }
+    let pattern = target_opt.or(sym)?;
+    let ext_list: Vec<String> = args
+        .get("extensions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let opts = WorkspaceGrepOptions {
+        fixed_strings: args.get("fixed_strings").and_then(Value::as_bool).unwrap_or(false),
+        ignore_case: args.get("ignore_case").and_then(Value::as_bool).unwrap_or(false),
+        word_boundary: args.get("word_boundary").and_then(Value::as_bool).unwrap_or(false),
+        max_matches: args.get("max_matches").and_then(Value::as_u64).unwrap_or(80) as usize,
+        context_lines: args.get("context").and_then(Value::as_u64).unwrap_or(0) as usize,
+        extensions: ext_list,
+        include_symbols: false,
+    };
+    let mut report = match grep_workspace(&ext_root, None, pattern, None, &opts) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let prev_len = report.matches.len();
+    report.matches.retain(|m| {
+        let rp = ext_root.join(&m.file_path);
+        !is_forbidden_external_readonly_path(&rp)
+            && crate::security::check_mcp_read_path_policy(&rp, protected).is_none()
+    });
+    if report.matches.len() != prev_len {
+        let uniq: std::collections::HashSet<&str> =
+            report.matches.iter().map(|m| m.file_path.as_str()).collect();
+        report.files_matched = uniq.len();
+        report.total_matches = report.matches.len();
+    }
+    let rendered = if want_json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e.into())),
+        }
+    } else {
+        format_grep_report_compact(&report)
+    };
+    Some(Ok(rendered))
 }
 
 /// Releases `shared_state` around heavy disk/git operations (`grep`, `diff`, `index`) so
@@ -594,6 +645,25 @@ pub(super) fn try_dispatch_heavy_tool_unlocked(
             cid_arg,
             allow_ws_infer,
         ) else {
+            if action == "grep"
+                && st.pinned_workspace_root.is_none()
+                && st
+                    .global_db
+                    .as_deref()
+                    .is_some_and(crate::security::is_mcp_external_readonly_allowed)
+            {
+                let protected = st.custom_protected_paths(None);
+                drop(st);
+                return run_external_readonly_grep_unlocked(
+                    args,
+                    raw_cwd_arg,
+                    target_opt,
+                    &files_arr,
+                    sym,
+                    want_json,
+                    &protected,
+                );
+            }
             return None;
         };
         let ws_root_str = ws_root.to_string_lossy().into_owned();

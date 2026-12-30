@@ -928,16 +928,29 @@ fn evaluate_pre_invocation_payload_inner(
     let dedup_token = format!("{ws_key}@ep={epoch}");
 
     let mut had_prior_cursor = false;
+    let mut preserved_hint_epoch: u32 = 0;
+    let mut preserved_epoch_start_max_cog_id: Option<u64> = None;
     if let Some(ref cid) = cid_opt {
         let proj_cur_key = format!("sys::pre_inv_dedup::{cid}");
-        let mut prior_hint_epoch: u32 = 0;
         if let Ok(cur_rec) = proj_db.get_by_key(NodeKind::TranscriptCursor, &proj_cur_key) {
             had_prior_cursor = true;
             if let Ok(cur_json) = serde_json::from_slice::<Value>(&cur_rec.payload) {
-                prior_hint_epoch = cur_json
+                let prior_epoch = cur_json
+                    .get("epoch_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let raw_hint_ep = cur_json
                     .get("pre_compact_hint_epoch")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as u32;
+                let prior_hint_epoch = if prior_epoch == epoch { raw_hint_ep } else { 0 };
+                preserved_hint_epoch = prior_hint_epoch;
+                if prior_epoch == epoch {
+                    preserved_epoch_start_max_cog_id = cur_json
+                        .get("epoch_start_max_cog_id")
+                        .or_else(|| cur_json.get("hydrated_max_cog_id"))
+                        .and_then(Value::as_u64);
+                }
                 if !has_sealed_reflex_for_error
                     && cur_json.get("dedup_token").and_then(Value::as_str)
                         == Some(dedup_token.as_str())
@@ -951,9 +964,15 @@ fn evaluate_pre_invocation_payload_inner(
                         );
                         let hydrated_max_cog_id_opt =
                             cur_json.get("hydrated_max_cog_id").and_then(Value::as_u64);
+                        let epoch_start_max_cog_id_opt = cur_json
+                            .get("epoch_start_max_cog_id")
+                            .and_then(Value::as_u64)
+                            .or(hydrated_max_cog_id_opt);
                         let grown_bytes =
                             libredb_cognitive::transcript_epoch_bytes_grown(&proj_db, cid);
-                        if let Some(hydrated_max_cog_id) = hydrated_max_cog_id_opt {
+                        if let (Some(hydrated_max_cog_id), Some(epoch_start_max_cog_id)) =
+                            (hydrated_max_cog_id_opt, epoch_start_max_cog_id_opt)
+                        {
                             let cur_hydrated_tok = cur_json
                                 .get("hydrated_tokens")
                                 .and_then(Value::as_u64)
@@ -961,13 +980,14 @@ fn evaluate_pre_invocation_payload_inner(
                             if hint_kb > 0
                                 && prior_hint_epoch < epoch
                                 && grown_bytes >= hint_kb.saturating_mul(1024)
-                                && max_cognitive_node_id(&proj_db) <= hydrated_max_cog_id
+                                && max_cognitive_node_id(&proj_db) <= epoch_start_max_cog_id
                             {
                                 let updated_cur = json!({
                                     "conversation_id": cid,
                                     "epoch_count": epoch,
                                     "dedup_token": dedup_token,
                                     "inferred_workspace": ws_key,
+                                    "epoch_start_max_cog_id": epoch_start_max_cog_id,
                                     "hydrated_max_cog_id": hydrated_max_cog_id,
                                     "hydrated_tokens": cur_hydrated_tok,
                                     "pre_compact_hint_epoch": epoch,
@@ -1066,13 +1086,15 @@ fn evaluate_pre_invocation_payload_inner(
             }
         }
         let max_cog_now = max_cognitive_node_id(&proj_db);
+        let epoch_start_max = preserved_epoch_start_max_cog_id.unwrap_or(max_cog_now);
         let next_cur = json!({
             "conversation_id": cid,
             "epoch_count": epoch,
             "dedup_token": dedup_token,
             "inferred_workspace": ws_key,
+            "epoch_start_max_cog_id": epoch_start_max,
             "hydrated_max_cog_id": max_cog_now,
-            "pre_compact_hint_epoch": prior_hint_epoch,
+            "pre_compact_hint_epoch": preserved_hint_epoch,
         });
         if let Ok(bytes) = serde_json::to_vec(&next_cur) {
             let _ = proj_db.put(
@@ -1116,9 +1138,17 @@ fn evaluate_pre_invocation_payload_inner(
         "guardrail:style_rules",
         false,
     );
-    // Avoid duplicating the 36-token style line on live personal installs when `AGENTS.md` is
-    // already loaded directly into the system prompt by the Antigravity plugin.
-    let style_already_in_plugin_agents = global_ldb_opt.is_none()
+    // Avoid duplicating the 36-token style line on live personal installs (both direct CLI hooks
+    // and `mcp-serve --global ~/.gemini/libredb/customizations.ldb` IPC callbacks) when `AGENTS.md`
+    // is already loaded directly into the system prompt by the Antigravity plugin.
+    let is_default_user_global_db = match effective_global_path.as_deref() {
+        None => true,
+        Some(gp) => {
+            crate::security::normalize_workspace_key(gp)
+                == crate::security::normalize_workspace_key(&default_global_ldb_path())
+        }
+    };
+    let style_already_in_plugin_agents = is_default_user_global_db
         && user_home_dir()
             .join(".gemini")
             .join("config")
@@ -1156,14 +1186,16 @@ fn evaluate_pre_invocation_payload_inner(
         if let Some(ref cid) = cid_opt {
             let proj_cur_key = format!("sys::pre_inv_dedup::{cid}");
             let max_cog_now = max_cognitive_node_id(&proj_db);
+            let epoch_start_max = preserved_epoch_start_max_cog_id.unwrap_or(max_cog_now);
             let cur_with_tok = json!({
                 "conversation_id": cid,
                 "epoch_count": epoch,
                 "dedup_token": dedup_token,
                 "inferred_workspace": ws_key,
+                "epoch_start_max_cog_id": epoch_start_max,
                 "hydrated_max_cog_id": max_cog_now,
                 "hydrated_tokens": emitted_tok,
-                "pre_compact_hint_epoch": 0u32,
+                "pre_compact_hint_epoch": preserved_hint_epoch,
             });
             if let Ok(bytes) = serde_json::to_vec(&cur_with_tok) {
                 let _ = proj_db.put(
@@ -1185,7 +1217,7 @@ fn evaluate_pre_invocation_payload_inner(
                         epoch,
                         last_file_len: fl,
                         epoch_start_byte_offset: fl.saturating_sub(grown),
-                        pre_compact_hint_epoch: 0,
+                        pre_compact_hint_epoch: preserved_hint_epoch,
                     },
                 );
             }
@@ -1200,12 +1232,36 @@ fn evaluate_pre_invocation_payload_inner(
         } else {
             crate::telemetry::record_event(evt);
         }
+        let mut steps = vec![json!({
+            "systemMessage": {
+                "systemMessage": context_block
+            }
+        })];
+        // Zero-LLM-token UI hygiene notice (`systemMessage: ""` + `metadata.user_markdown`)
+        // emitted at most once on initial session start if an older workspace accumulated > 10 snapshots.
+        if !had_prior_cursor && invocation_num == 0 {
+            let active_snapshot_count =
+                proj_db.list_inodes(Some(NodeKind::Snapshot), false).len();
+            if active_snapshot_count > 10 {
+                let ws_label = ws_root
+                    .as_deref()
+                    .map(crate::security::strip_verbatim_prefix)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "workspace".to_owned());
+                steps.push(json!({
+                    "systemMessage": {
+                        "systemMessage": "",
+                        "metadata": {
+                            "user_markdown": format!(
+                                "> **LibreDB memory hygiene:** `{ws_label}` currently stores {active_snapshot_count} active snapshots. Run `libredb consolidate \"{ws_label}\"` once in a terminal to compact stale entries."
+                            )
+                        }
+                    }
+                }));
+            }
+        }
         Ok(json!({
-            "injectSteps": [{
-                "systemMessage": {
-                    "systemMessage": context_block
-                }
-            }]
+            "injectSteps": steps
         }))
     }
 }
@@ -1616,22 +1672,39 @@ fn build_project_memory_hydration_with_cap(
     let mut recency_dec_lines: Vec<String> = Vec::new();
     if !decision_ids.is_empty() {
         decision_ids.sort_by(|a, b| b.0.cmp(&a.0));
-        let live_dec_set: std::collections::HashSet<u64> =
-            decision_ids.iter().map(|(id, _)| *id).collect();
+        let dec_key_map: std::collections::HashMap<u64, Option<&str>> = decision_ids
+            .iter()
+            .map(|(id, k)| (*id, k.as_deref()))
+            .collect();
+        let mut seen_dec_series: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
         let mut bm25_dids: Vec<u64> = Vec::with_capacity(2);
         if let Some((q, ref idx)) = bm25_opt {
-            for hit in idx.search(q, Some(&[NodeKind::Decision]), 4) {
-                if live_dec_set.contains(&hit.node_id) && !bm25_dids.contains(&hit.node_id) {
-                    bm25_dids.push(hit.node_id);
-                    if bm25_dids.len() >= 2 {
-                        break;
+            let q_low = q.to_ascii_lowercase();
+            for hit in idx.search(q, Some(&[NodeKind::Decision]), 6) {
+                let Some(&k_opt) = dec_key_map.get(&hit.node_id) else {
+                    continue;
+                };
+                if bm25_dids.contains(&hit.node_id) {
+                    continue;
+                }
+                let explicitly_named = k_opt.is_some_and(|k| {
+                    let kl = k.trim().to_ascii_lowercase();
+                    kl.len() >= 4 && q_low.contains(&kl)
+                });
+                if let Some(bucket) = version_series_bucket(k_opt) {
+                    if !explicitly_named && !seen_dec_series.insert(bucket) {
+                        continue;
                     }
+                    seen_dec_series.insert(bucket);
+                }
+                bm25_dids.push(hit.node_id);
+                if bm25_dids.len() >= 2 {
+                    break;
                 }
             }
         }
         let mut all_dids = bm25_dids.clone();
-        let mut seen_dec_series: std::collections::HashSet<&'static str> =
-            std::collections::HashSet::new();
         for (did, k_opt) in &decision_ids {
             if all_dids.len() >= 3 {
                 break;
@@ -1645,16 +1718,6 @@ fn build_project_memory_hydration_with_cap(
                 }
             }
             all_dids.push(*did);
-        }
-        if all_dids.len() < 3 {
-            for (did, _) in &decision_ids {
-                if all_dids.len() >= 3 {
-                    break;
-                }
-                if !all_dids.contains(did) {
-                    all_dids.push(*did);
-                }
-            }
         }
         if let Ok((recs, _)) = proj_db.get_many_coalesced(&all_dids) {
             let rec_map: std::collections::HashMap<u64, _> =
@@ -1684,23 +1747,40 @@ fn build_project_memory_hydration_with_cap(
     let mut recency_fact_lines: Vec<String> = Vec::new();
     if !fact_ids.is_empty() {
         fact_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let live_fact_set: std::collections::HashSet<u64> =
-            fact_ids.iter().map(|(_, id, _)| *id).collect();
+        let fact_key_map: std::collections::HashMap<u64, Option<&str>> = fact_ids
+            .iter()
+            .map(|(_, id, k)| (*id, k.as_deref()))
+            .collect();
+        let mut seen_fact_series: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
         let mut bm25_fids: Vec<u64> = Vec::with_capacity(2);
         if let Some((q, ref idx)) = bm25_opt {
-            for hit in idx.search(q, Some(&[NodeKind::Fact]), 4) {
-                if live_fact_set.contains(&hit.node_id) && !bm25_fids.contains(&hit.node_id) {
-                    bm25_fids.push(hit.node_id);
-                    if bm25_fids.len() >= 2 {
-                        break;
+            let q_low = q.to_ascii_lowercase();
+            for hit in idx.search(q, Some(&[NodeKind::Fact]), 6) {
+                let Some(&k_opt) = fact_key_map.get(&hit.node_id) else {
+                    continue;
+                };
+                if bm25_fids.contains(&hit.node_id) {
+                    continue;
+                }
+                let explicitly_named = k_opt.is_some_and(|k| {
+                    let kl = k.trim().to_ascii_lowercase();
+                    kl.len() >= 4 && q_low.contains(&kl)
+                });
+                if let Some(bucket) = version_series_bucket(k_opt) {
+                    if !explicitly_named && !seen_fact_series.insert(bucket) {
+                        continue;
                     }
+                    seen_fact_series.insert(bucket);
+                }
+                bm25_fids.push(hit.node_id);
+                if bm25_fids.len() >= 2 {
+                    break;
                 }
             }
         }
         let target_fact_cap = if bm25_fids.is_empty() { 5 } else { 6 };
         let mut all_fids = bm25_fids.clone();
-        let mut seen_fact_series: std::collections::HashSet<&'static str> =
-            std::collections::HashSet::new();
         for (_, id, k_opt) in &fact_ids {
             if all_fids.len() >= target_fact_cap {
                 break;
@@ -1714,16 +1794,6 @@ fn build_project_memory_hydration_with_cap(
                 }
             }
             all_fids.push(*id);
-        }
-        if all_fids.len() < target_fact_cap {
-            for (_, id, _) in &fact_ids {
-                if all_fids.len() >= target_fact_cap {
-                    break;
-                }
-                if !all_fids.contains(id) {
-                    all_fids.push(*id);
-                }
-            }
         }
         if let Ok((recs, _)) = proj_db.get_many_coalesced(&all_fids) {
             let rec_map: std::collections::HashMap<u64, _> =
@@ -5051,6 +5121,194 @@ fn unique_end() {
         drop(ram_state);
         drop(pdb_b);
         drop(pdb_a);
+        drop(gdb);
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn v261_no_duplicate_pre_compact_strict_series_collapse_and_user_markdown_hygiene() {
+        use libredb_core::{LibreDb, NodeKind, WriteRequest};
+        use std::sync::Arc;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("libredb_v261_hooks_{}_{}", std::process::id(), nanos));
+        let _ = fs::remove_dir_all(&base_dir);
+        let ws = base_dir.join("repo");
+        fs::create_dir_all(ws.join(".agents")).unwrap();
+
+        let global_path = base_dir.join("customizations.ldb");
+        let gdb = LibreDb::open(&global_path).unwrap();
+        let pdb = Arc::new(LibreDb::open(ws.join(".agents").join("memory.ldb")).unwrap());
+
+        pdb.put(
+            WriteRequest::new(NodeKind::Config, b"4".to_vec()).with_key("pre_compact_hint_kb"),
+        )
+        .unwrap();
+        // Seed 3 `bench_v*` facts + 3 `v<digits>_*` decisions sharing BM25 query words ("audit", "release")
+        // AND 12 legacy snapshots (`> 10` threshold for zero-token `metadata.user_markdown` notice):
+        for (k, v) in [
+            ("bench_v253_old", "bench_v253_old = audit release alpha"),
+            ("bench_v254_mid", "bench_v254_mid = audit release beta"),
+            ("bench_v260_new", "bench_v260_new = audit release gamma"),
+        ] {
+            pdb.put(WriteRequest::new(NodeKind::Fact, v.as_bytes().to_vec()).with_key(k))
+                .unwrap();
+        }
+        for (k, v) in [
+            ("v253_release", "[Decision: v253_release] audit release alpha"),
+            ("v254_release", "[Decision: v254_release] audit release beta"),
+            ("v260_release", "[Decision: v260_release] audit release gamma"),
+        ] {
+            pdb.put(WriteRequest::new(NodeKind::Decision, v.as_bytes().to_vec()).with_key(k))
+                .unwrap();
+        }
+        for i in 1..=12 {
+            pdb.put(WriteRequest::new(
+                NodeKind::Snapshot,
+                format!("Legacy snapshot #{i}").into_bytes(),
+            ))
+            .unwrap();
+        }
+        let mut cog = libredb_cognitive::CognitiveEngine::open_db(Arc::clone(&pdb)).unwrap();
+        cog.save_index_snapshot().unwrap();
+        crate::security::seal_workspace_memory(&gdb, &pdb, &ws).unwrap();
+
+        let transcript = base_dir.join("transcript.jsonl");
+        fs::write(
+            &transcript,
+            "{\"type\":\"USER_INPUT\",\"content\":\"audit release\"}\n",
+        )
+        .unwrap();
+
+        let mut ram_state = crate::mcp::McpServerState::new(None, Some(&global_path)).unwrap();
+        let make_payload = |tp: &std::path::Path, prompt: &str| {
+            json!({
+                "conversationId": "cid-v261",
+                "invocationNum": 0,
+                "transcriptPath": tp.to_string_lossy(),
+                "workspacePaths": [ws.to_string_lossy()],
+                "lastUserInput": prompt
+            })
+        };
+
+        // 1. Initial hydration:
+        //    - Strict version-series collapse even under BM25 match & no unfiltered backfill (strictly 1 `bench_v*` & 1 `v*` decision!)
+        //    - Emits 2nd zero-LLM-token `metadata.user_markdown` hygiene step because `active_snapshots == 12 > 10`!
+        let r0 = super::evaluate_pre_invocation_payload_with_ram_state(
+            &make_payload(&transcript, "audit release"),
+            Some(&global_path),
+            &mut ram_state,
+        )
+        .unwrap();
+        let steps0 = r0["injectSteps"].as_array().unwrap();
+        assert_eq!(
+            steps0.len(),
+            2,
+            "Expected hydration + zero-token user_markdown hygiene step when snapshots > 10: {r0}"
+        );
+        let msg0 = steps0[0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        let bench_hits = ["bench_v253_old", "bench_v254_mid", "bench_v260_new"]
+            .iter()
+            .filter(|k| msg0.contains(*k))
+            .count();
+        let dec_hits = ["v253_release", "v254_release", "v260_release"]
+            .iter()
+            .filter(|k| msg0.contains(*k))
+            .count();
+        assert_eq!(
+            bench_hits, 1,
+            "Strict series collapse must emit at most 1 bench_v* fact (no BM25/backfill leak): {msg0}"
+        );
+        assert_eq!(
+            dec_hits, 1,
+            "Strict series collapse must emit at most 1 v<digits>_* decision (no backfill leak): {msg0}"
+        );
+        assert_eq!(
+            steps0[1]["systemMessage"]["systemMessage"].as_str(),
+            Some(""),
+            "Hygiene step must have empty systemMessage (0 LLM tokens)"
+        );
+        assert!(steps0[1]["systemMessage"]["metadata"]["user_markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("libredb consolidate"));
+
+        // 2. Grow transcript past 4 KiB with no memory write -> Pre-Compact fires ONCE in epoch 1:
+        let mut big = fs::read_to_string(&transcript).unwrap();
+        big.push_str(&format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",\"content\":\"{}\"}}\n",
+            "x".repeat(5_500)
+        ));
+        fs::write(&transcript, &big).unwrap();
+        let r_hint = super::evaluate_pre_invocation_payload_with_ram_state(
+            &make_payload(&transcript, "continue"),
+            Some(&global_path),
+            &mut ram_state,
+        )
+        .unwrap();
+        assert!(r_hint["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[LibreDB Pre-Compact]"));
+
+        // 3. Commit new memory AND force a mid-epoch re-hydration (by clearing `dedup_token` in cursor
+        // while staying in `epoch == 1`): `pre_compact_hint_epoch` and `epoch_start_max_cog_id` MUST
+        // survive so `[LibreDB Pre-Compact]` NEVER fires a 2nd time in epoch 1!
+        pdb.put(
+            WriteRequest::new(NodeKind::Fact, b"active_version = 2.6.1".to_vec())
+                .with_key("active_version"),
+        )
+        .unwrap();
+        crate::security::seal_workspace_memory(&gdb, &pdb, &ws).unwrap();
+        // Simulate mid-epoch re-hydration (e.g., workspace switch back or cursor dedup refresh):
+        let cur_rec = pdb
+            .get_by_key(NodeKind::TranscriptCursor, "sys::pre_inv_dedup::cid-v261")
+            .unwrap();
+        let mut cur_val: serde_json::Value = serde_json::from_slice(&cur_rec.payload).unwrap();
+        cur_val["dedup_token"] = json!("force-mid-epoch-rehydrate@ep=1");
+        pdb.put(
+            WriteRequest::new(
+                NodeKind::TranscriptCursor,
+                serde_json::to_vec(&cur_val).unwrap(),
+            )
+            .with_key("sys::pre_inv_dedup::cid-v261"),
+        )
+        .unwrap();
+
+        let r_rehyd = super::evaluate_pre_invocation_payload_with_ram_state(
+            &make_payload(&transcript, "after memorize"),
+            Some(&global_path),
+            &mut ram_state,
+        )
+        .unwrap();
+        assert_eq!(r_rehyd["injectSteps"].as_array().unwrap().len(), 1);
+
+        // Grow transcript by another 6 KiB in the SAME epoch 1 -> MUST NOT fire duplicate Pre-Compact!
+        big.push_str(&format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",\"content\":\"{}\"}}\n",
+            "y".repeat(6_000)
+        ));
+        fs::write(&transcript, &big).unwrap();
+        let r_no_dup = super::evaluate_pre_invocation_payload_with_ram_state(
+            &make_payload(&transcript, "next turn same epoch"),
+            Some(&global_path),
+            &mut ram_state,
+        )
+        .unwrap();
+        assert_eq!(
+            r_no_dup["injectSteps"].as_array().unwrap().len(),
+            0,
+            "Pre-Compact hint must NEVER fire a second time in the same epoch after re-hydration: {r_no_dup}"
+        );
+
+        drop(ram_state);
+        drop(pdb);
         drop(gdb);
         let _ = fs::remove_dir_all(&base_dir);
     }

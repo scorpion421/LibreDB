@@ -485,12 +485,15 @@ pub fn execute_atomic_batch(db: &LibreDb, spec: &AtomicBatchSpec) -> Result<Atom
         if clean.is_empty() {
             continue;
         }
-        let key = if clean.starts_with("task::") {
+        let prefixed = if clean.starts_with("task::") {
             clean.to_owned()
         } else {
             format!("task::{clean}")
         };
-        if db.deprecate_key(NodeKind::Task, &key).unwrap_or(false) {
+        let closed = db.deprecate_key(NodeKind::Task, &prefixed).unwrap_or(false)
+            || (!clean.starts_with("task::")
+                && db.deprecate_key(NodeKind::Task, clean).unwrap_or(false));
+        if closed {
             deprecated_count += 1;
         }
     }
@@ -678,11 +681,28 @@ pub fn consolidate_workspace_memory(
         {
             now_ns.saturating_sub(ino.updated_ns) > session_ttl_ns
         } else if let Some(root) = ws_root {
-            if let Some(rel) = k
+            let stripped_opt = k
                 .strip_prefix(crate::skeleton::SKELETON_KEY_PREFIX)
-                .or_else(|| k.strip_prefix("edit_count::"))
-            {
-                !rel.is_empty() && !rel.contains(':') && !root.join(rel).exists()
+                .or_else(|| k.strip_prefix("edit_count::"));
+            if let Some(rel) = stripped_opt {
+                let clean_rel = rel.trim().trim_start_matches("./");
+                !clean_rel.is_empty()
+                    && !clean_rel.contains(':')
+                    && !clean_rel.starts_with("..")
+                    && !root.join(clean_rel).exists()
+            } else if !k.contains("::") {
+                let clean_rel = k.trim().trim_start_matches("./");
+                let looks_like_workspace_file = clean_rel.contains('/')
+                    || clean_rel.contains('.')
+                    || matches!(
+                        clean_rel,
+                        "Makefile" | "Dockerfile" | "LICENSE" | "VERSION"
+                    );
+                !clean_rel.is_empty()
+                    && looks_like_workspace_file
+                    && !clean_rel.contains(':')
+                    && !clean_rel.starts_with("..")
+                    && !root.join(clean_rel).exists()
             } else {
                 false
             }

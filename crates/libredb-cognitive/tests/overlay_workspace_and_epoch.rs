@@ -587,3 +587,146 @@ fn v260_memory_hygiene_ambient_pitfalls_and_guardrail_precision() {
         "Genuine German Deppenbindestriche must still be caught"
     );
 }
+
+#[test]
+fn v261_bare_workingset_prune_e0599_eviction_and_cli_noise_filter() {
+    use libredb_cognitive::{
+        consolidate_workspace_memory, is_ambient_typo_pitfall, is_banal_syntax_error,
+        learn_explicit_error_resolution, ErrorPitfallBook, LearnedPitfallEntry,
+        ERROR_PITFALL_BOOK_KEY,
+    };
+
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("alive.rs"), "pub fn alive() {}\n").unwrap();
+
+    let db = LibreDb::open(dir.path().join("v261.ldb")).unwrap();
+
+    // 1. Stage 1 banality filter rejects CLI usage, wrong-cwd Cargo.toml, and unused_mut prose noise:
+    assert!(is_banal_syntax_error(
+        "Error: Unexpected argument 'crates/foo.rs' for 'grep'."
+    ));
+    assert!(is_banal_syntax_error(
+        "error: could not find `Cargo.toml` in `C:\\Program Files\\PowerShell\\7` or any parent directory"
+    ));
+    assert!(is_banal_syntax_error(
+        "error: variable does not need to be mutable"
+    ));
+    assert!(is_banal_syntax_error(
+        "Error: I/O error: Das System kann den angegebenen Pfad nicht finden. (os error 3)"
+    ));
+
+    // 2. E0599 `no method named` is classified as an ambient typo pitfall (when occurrences == 1
+    // and auto-harvested), and ring-buffer overflow evicts ambient typos BEFORE durable pitfalls:
+    let e0599_typo = LearnedPitfallEntry {
+        id: "e0599_typo".to_owned(),
+        error_code: Some("e0599".to_owned()),
+        trigger_tokens: vec!["e0599".to_owned(), "format_compact".to_owned()],
+        action_tokens: vec!["cargo".to_owned()],
+        affected_symbols: vec!["src/alive.rs::alive".to_owned()],
+        resolution_tokens: vec!["render_compact".to_owned()],
+        directive:
+            "Avoid repeat error (error[E0599]: no method named `format_compact` found for struct `FileSkeleton`): apply verified fix."
+                .to_owned(),
+        confidence: 0.80,
+        occurrences: 1,
+        last_learned_ns: 999_999,
+        supersedes: Vec::new(),
+    };
+    assert!(is_ambient_typo_pitfall(&e0599_typo));
+
+    let mut book = ErrorPitfallBook::default();
+    for i in 0..127 {
+        book.pitfalls.insert(
+            format!("e0382_durable_{i:03}"),
+            LearnedPitfallEntry {
+                id: format!("e0382_durable_{i:03}"),
+                error_code: Some("e0382".to_owned()),
+                trigger_tokens: vec!["e0382".to_owned()],
+                action_tokens: vec!["cargo".to_owned()],
+                affected_symbols: vec!["src/alive.rs::alive".to_owned()],
+                resolution_tokens: vec!["clone".to_owned()],
+                directive: format!("Durable borrow fix #{i}"),
+                confidence: 0.78,
+                occurrences: 1,
+                last_learned_ns: 100 + i as u128,
+                supersedes: Vec::new(),
+            },
+        );
+    }
+    // Insert 1 newer higher-confidence (0.80, ts=999_999) ambient E0599 typo -> total 128 entries:
+    book.pitfalls.insert(e0599_typo.id.clone(), e0599_typo);
+    db.put(
+        WriteRequest::new(NodeKind::Generic, serde_json::to_vec(&book).unwrap())
+            .with_key(ERROR_PITFALL_BOOK_KEY),
+    )
+    .unwrap();
+
+    // Teaching 129th durable pitfall MUST evict `e0599_typo` first (despite higher conf & newer ts)!
+    let _ = learn_explicit_error_resolution(
+        &db,
+        "error[E0597]: `snap` does not live long enough in alive_guard",
+        "Drop lock guard before returning borrowed slice from alive_guard",
+        Some("cargo"),
+        &["src/alive.rs::alive".to_owned()],
+        &[],
+    )
+    .unwrap();
+    let rec_after_evict = db
+        .get_by_key(NodeKind::Generic, ERROR_PITFALL_BOOK_KEY)
+        .unwrap();
+    let book_after_evict: ErrorPitfallBook =
+        serde_json::from_slice(&rec_after_evict.payload).unwrap();
+    assert_eq!(book_after_evict.pitfalls.len(), 128);
+    assert!(
+        !book_after_evict.pitfalls.contains_key("e0599_typo"),
+        "One-off ambient E0599 typo must be evicted before durable structural pitfalls"
+    );
+    assert!(book_after_evict.pitfalls.contains_key("e0382_durable_000"));
+
+    // 3. Bare relative path `WorkingSet` entries (`[WorkingSet edits=N] src/deleted_old.rs`) are
+    // pruned by `consolidate_workspace_memory` while live files and non-prefixed tasks close cleanly:
+    db.put(
+        WriteRequest::new(
+            NodeKind::WorkingSet,
+            b"[WorkingSet edits=4] src/deleted_old.rs".to_vec(),
+        )
+        .with_key("src/deleted_old.rs"),
+    )
+    .unwrap();
+    db.put(
+        WriteRequest::new(
+            NodeKind::WorkingSet,
+            b"[WorkingSet edits=2] src/alive.rs".to_vec(),
+        )
+        .with_key("src/alive.rs"),
+    )
+    .unwrap();
+    db.put(
+        WriteRequest::new(NodeKind::Task, b"[raw_t1] | in_progress | high".to_vec())
+            .with_key("raw_t1"),
+    )
+    .unwrap();
+
+    let batch_rep = execute_atomic_batch(
+        &db,
+        &AtomicBatchSpec {
+            close_tasks: vec!["raw_t1".to_owned()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(batch_rep.deprecated_count, 1);
+    assert!(db.get_by_key(NodeKind::Task, "raw_t1").is_err());
+
+    let crep = consolidate_workspace_memory(&db, Some(dir.path())).unwrap();
+    assert_eq!(
+        crep.orphaned_working_set_pruned, 1,
+        "Bare deleted file path in WorkingSet must be pruned"
+    );
+    assert!(db
+        .get_by_key(NodeKind::WorkingSet, "src/deleted_old.rs")
+        .is_err());
+    assert!(db.get_by_key(NodeKind::WorkingSet, "src/alive.rs").is_ok());
+}
