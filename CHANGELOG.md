@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.3] - 2026-12-31
+
+### Changed
+- **Fail-fast guardrail check ordering before builds (`AGENTS.md`, personal profile)**: Moved `libredb guardrail check --staged --strict` ahead of `build && test && verify` in the personal rules directive so style or formatting violations fail in under `50 ms` instead of surfacing after long release builds.
+
+### Fixed
+- **Diff-scoped style checks on staged source files (`libredb guardrail check --staged`, `libredb git-sync`)**: When auditing staged changes in source code files (such as `.rs`, `.ts`, or `.py`), `no-em-en-dash` and `no-emojis` now inspect only newly added or modified diff lines so untouched upstream comments in forked repositories no longer block commits, while prose files (`.md`, `.txt`, `.html`) and all security rules (hardcoded secrets, credentials, VBScript) continue full-file auditing.
+
 ## [2.6.2] - 2026-12-30
 
 ### Changed

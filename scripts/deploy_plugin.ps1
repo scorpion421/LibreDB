@@ -10,8 +10,8 @@ $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $VersionFile = Join-Path $ProjectRoot "VERSION"
-$LibreVersion = if (Test-Path $VersionFile) { (Get-Content -Raw $VersionFile).Trim() } else { "2.6.2" }
-if (-not $LibreVersion) { $LibreVersion = "2.6.2" }
+$LibreVersion = if (Test-Path $VersionFile) { (Get-Content -Raw $VersionFile).Trim() } else { "2.6.3" }
+if (-not $LibreVersion) { $LibreVersion = "2.6.3" }
 $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $GeminiDir = Join-Path $UserHome ".gemini"
 $LibreHome = Join-Path $GeminiDir "libredb"
@@ -479,7 +479,7 @@ All system rules, coding standards, administrative credentials, and skills live 
 5. **Turn-economy, diagnostics, and built-in benchmarks**:
    - **Anti-salami-slicing**: Read files `<= 800 lines` in one `read_file` call; for `> 800 lines` (or repeated reads of files `> 400 lines`) use `libredb_code` (`skeleton`, `locate`, `fim` including file-less `symbol`, `impact`, `grep`, `diff` with batched `files`/`symbols`/`slices`) and batch parallel reads.
    - **Subagent firewall**: Run 1-3 file edits and WMI/CIM commands in main context; delegate `>= 4` searches or `> 5` files to `research` (`Model="flash"`).
-   - **Batching & verification**: Fix entire bug classes before rebuilding, fold verbose test/build logs via `libredb run -- <cmd>` or `libredb fold`, chain `build && test && verify`, commit memory via `libredb_memorize`, check `libredb guardrail check --path "<dir>" --staged --strict`, inspect savings/benchmarks natively via `libredb savings` and `libredb bench` (zero ad-hoc scripts), and use `WaitMsBeforeAsync=10000` without polling. Note any internal tool workarounds briefly at the end.
+   - **Batching & verification**: Fix entire bug classes before rebuilding, run `libredb guardrail check --path "<dir>" --staged --strict` BEFORE `build && test && verify` (fail-fast in `< 50 ms` to avoid duplicate builds), fold verbose test/build logs via `libredb run -- <cmd>` or `libredb fold`, chain `build && test && verify`, commit memory via `libredb_memorize` after verification, inspect savings/benchmarks natively via `libredb savings` and `libredb bench` (zero ad-hoc scripts), and use `WaitMsBeforeAsync=10000` without polling. Note any internal tool workarounds briefly at the end.
 
 6. **Autonomous project memory & Git/Gitea sync (pure Pull)**:
    - Recall via `libredb_pulse` (`query`, `cwd`, `cid`, `budget`) and `libredb get-skill <name> [--section "<Section>"]` / `libredb slice-skill "<query>"` on pure-Rust `.agents/memory.ldb`; persist via `libredb_memorize` (`{"facts":{...},"decisions":{...},"tasks":[{"key":"...","title":"...","status":"done"}],"snapshot":"...","deprecate_facts":[],"close_tasks":[],"cwd":"...","cid":"..."}`) only after implementation and verification succeed (never speculatively during planning). Clean new folders (without a foreign `.agents/memory.ldb`) work automatically with zero `libredb trust` needed; never write a new project's memory into another workspace's `.ldb`.

@@ -1304,6 +1304,11 @@ pub fn audit_workspace_guardrails_with_prefixes(
         collect_workspace_text_files(project_dir, &mut all)?;
         all
     };
+    let staged_added_lines = if staged_only {
+        collect_git_staged_added_lines(project_dir)
+    } else {
+        None
+    };
 
     let mut files_checked = 0usize;
     let mut violations = Vec::new();
@@ -1336,12 +1341,30 @@ pub fn audit_workspace_guardrails_with_prefixes(
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        violations.extend(check_text_guardrails_with_options(
+        let is_prose = is_prose_style_target_file(&rel);
+        let added_lines_for_file = staged_added_lines
+            .as_ref()
+            .and_then(|map| map.get(&rel));
+        let mut file_violations = check_text_guardrails_with_options(
             text,
             &rel,
             true,
             custom_secret_prefixes,
-        ));
+        );
+        if staged_only && !is_prose {
+            if let Some(added_set) = added_lines_for_file {
+                file_violations.retain(|v| {
+                    !matches!(v.rule.as_str(), "no-em-en-dash" | "no-emojis")
+                        || added_set.contains(&v.line)
+                });
+            } else if staged_added_lines.is_some() {
+                // File staged with zero added lines (e.g. pure deletion/mode change): skip style rules
+                // on untouched upstream source code while keeping all security rules active.
+                file_violations
+                    .retain(|v| !matches!(v.rule.as_str(), "no-em-en-dash" | "no-emojis"));
+            }
+        }
+        violations.extend(file_violations);
         violations.extend(check_german_prose_style(text, &rel));
     }
 
@@ -1631,7 +1654,16 @@ fn should_skip_binary_ext(path: &Path) -> bool {
 
 fn collect_git_staged_files(project_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let out = Command::new("git")
-        .args(["diff", "--cached", "--name-only", "--diff-filter=ACMR"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--name-only",
+            "--diff-filter=ACMR",
+        ])
         .current_dir(project_dir)
         .output()?;
     if !out.status.success() {
@@ -1650,6 +1682,70 @@ fn collect_git_staged_files(project_dir: &Path) -> std::io::Result<Vec<PathBuf>>
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
         })
         .collect())
+}
+
+/// Parses `git diff --cached --unified=0` to return the exact 1-based line numbers added or
+/// modified per staged file (forward-slash relative path). Returns `None` if `project_dir` is not
+/// a Git repository or `git diff --cached` fails.
+fn collect_git_staged_added_lines(
+    project_dir: &Path,
+) -> Option<std::collections::HashMap<String, std::collections::HashSet<usize>>> {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--cached",
+            "--unified=0",
+            "--no-color",
+            "--diff-filter=ACMR",
+        ])
+        .current_dir(project_dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut map: std::collections::HashMap<String, std::collections::HashSet<usize>> =
+        std::collections::HashMap::new();
+    let mut current_file: Option<String> = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            if let Some(rel) = rest.strip_prefix("b/") {
+                current_file = Some(rel.trim().replace('\\', "/"));
+            } else {
+                current_file = None;
+            }
+            continue;
+        }
+        if let (Some(ref rel), Some(after_at)) = (&current_file, line.strip_prefix("@@ ")) {
+            if let Some(end_at) = after_at.find(" @@") {
+                let header = &after_at[..end_at];
+                if let Some(plus_part) = header.split_whitespace().find(|t| t.starts_with('+')) {
+                    let spec = &plus_part[1..];
+                    let (start_s, count_s) = match spec.split_once(',') {
+                        Some((s, c)) => (s, Some(c)),
+                        None => (spec, None),
+                    };
+                    if let Ok(start) = start_s.parse::<usize>() {
+                        let count = count_s
+                            .and_then(|c| c.parse::<usize>().ok())
+                            .unwrap_or(1);
+                        if count > 0 {
+                            let entry = map.entry(rel.clone()).or_default();
+                            for ln in start..start.saturating_add(count) {
+                                entry.insert(ln);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(map)
 }
 
 fn collect_workspace_text_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -1912,5 +2008,115 @@ mod tests {
                 .is_none(),
             "expected unrestricted personal profile to allow local code search"
         );
+    }
+
+    #[test]
+    fn staged_audit_checks_style_only_on_added_source_lines_while_keeping_full_security_and_prose_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let upstream_rs = src_dir.join("preview.rs");
+        fs::write(
+            &upstream_rs,
+            "// Pre-existing upstream comment \u{2014} untouched\npub fn preview() -> usize {\n    1\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local.dev",
+                "commit",
+                "-q",
+                "-m",
+                "upstream baseline",
+            ])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+
+        // 1. Modify only line 3 cleanly: untouched upstream em-dash on line 1 must NOT fail `--staged`!
+        fs::write(
+            &upstream_rs,
+            "// Pre-existing upstream comment \u{2014} untouched\npub fn preview() -> usize {\n    2\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("git")
+            .args(["add", "src/preview.rs"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let rep_clean = audit_workspace_guardrails(root, true).unwrap();
+        assert!(
+            rep_clean.passed(true),
+            "Untouched upstream em-dash on line 1 must not block staged commit: {:?}",
+            rep_clean.violations
+        );
+
+        // 2. Adding a NEW em-dash on line 3 MUST be caught immediately!
+        fs::write(
+            &upstream_rs,
+            "// Pre-existing upstream comment \u{2014} untouched\npub fn preview() -> usize {\n    // new comment \u{2014} added by us\n    2\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("git")
+            .args(["add", "src/preview.rs"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let rep_new_dash = audit_workspace_guardrails(root, true).unwrap();
+        assert!(
+            rep_new_dash
+                .violations
+                .iter()
+                .any(|v| v.rule == "no-em-en-dash" && v.line == 3),
+            "Newly added em-dash on staged line 3 must still be caught: {:?}",
+            rep_new_dash.violations
+        );
+        assert!(
+            !rep_new_dash.violations.iter().any(|v| v.line == 1),
+            "Untouched line 1 must remain filtered out: {:?}",
+            rep_new_dash.violations
+        );
+
+        // 3. Prose files (.md) continue full-file style enforcement, and security rules (secrets)
+        // continue full-file enforcement even on untouched lines!
+        let doc_md = root.join("notes.md");
+        fs::write(&doc_md, "# Notes\n\nText with \u{2014} dash.\n").unwrap();
+        let secret_rs = src_dir.join("leak.rs");
+        let fake_tok = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwx");
+        fs::write(&secret_rs, format!("const K: &str = \"{fake_tok}\";\n")).unwrap();
+        assert!(Command::new("git")
+            .args(["add", "notes.md", "src/leak.rs"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let rep_both = audit_workspace_guardrails(root, true).unwrap();
+        assert!(rep_both
+            .violations
+            .iter()
+            .any(|v| v.file == "notes.md" && v.rule == "no-em-en-dash"));
+        assert!(rep_both
+            .violations
+            .iter()
+            .any(|v| v.file == "src/leak.rs" && v.rule == "no-hardcoded-secrets"));
     }
 }
