@@ -299,32 +299,34 @@ pub fn check_command_guardrails_with_options(
         });
     }
 
-    // 5. Block Git execution-hook hijacks (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`,
-    //    `protocol.ext.allow`) and (on strict/neutral profiles) shell access targeting
+    // 5. On strict/neutral profiles, block Git execution-hook hijacks (`core.hooksPath`,
+    //    `core.fsmonitor`, `core.sshCommand`, `protocol.ext.allow`) and shell access targeting
     //    `.vault.key`, `.seal_locks`, `.host_roots.json`, or `.quarantine_notified.json`.
-    if let Some(reason) =
-        detect_git_exec_or_vault_tamper_command(&cmd_low, unrestricted_personal_access)
-    {
-        return Some(GuardrailViolation {
-            rule: "no-git-exec-hijack-or-vault-tamper".to_owned(),
-            severity: "CRITICAL".to_owned(),
-            file: "<command>".to_owned(),
-            line: 1,
-            message: reason.to_owned(),
-            snippet: truncate_ascii_safe(trimmed, 100),
-        });
-    }
+    if !unrestricted_personal_access {
+        if let Some(reason) = detect_git_exec_or_vault_tamper_command(&cmd_low) {
+            return Some(GuardrailViolation {
+                rule: "no-git-exec-hijack-or-vault-tamper".to_owned(),
+                severity: "CRITICAL".to_owned(),
+                file: "<command>".to_owned(),
+                line: 1,
+                message: reason.to_owned(),
+                snippet: truncate_ascii_safe(trimmed, 100),
+            });
+        }
 
-    // 6. Block agents from executing mutating `libredb trust` via run_command (Zero Trust invariant).
-    if detect_mutating_libredb_trust_command(trimmed) {
-        return Some(GuardrailViolation {
-            rule: "no-agent-self-trust".to_owned(),
-            severity: "CRITICAL".to_owned(),
-            file: "<command>".to_owned(),
-            line: 1,
-            message: "Agents must never run mutating 'libredb trust' commands to self-authorize, seal, or revoke workspaces. Ask the user to run 'libredb trust \"<path>\"' or 'libredb trust --revoke \"<path>\"' directly in a terminal (read-only 'libredb trust --list' is allowed).".to_owned(),
-            snippet: truncate_ascii_safe(trimmed, 100),
-        });
+        // 6. On strict/neutral profiles, block agents from executing mutating `libredb trust` via
+        //    run_command (Zero Trust invariant). On `--profile personal` (`unrestricted_personal_access`),
+        //    impose zero access restrictions so the user's assistant can manage local workspaces freely.
+        if detect_mutating_libredb_trust_command(trimmed) {
+            return Some(GuardrailViolation {
+                rule: "no-agent-self-trust".to_owned(),
+                severity: "CRITICAL".to_owned(),
+                file: "<command>".to_owned(),
+                line: 1,
+                message: "Agents must never run mutating 'libredb trust' commands to self-authorize, seal, or revoke workspaces. Ask the user to run 'libredb trust \"<path>\"' or 'libredb trust --revoke \"<path>\"' directly in a terminal (read-only 'libredb trust --list' is allowed).".to_owned(),
+                snippet: truncate_ascii_safe(trimmed, 100),
+            });
+        }
     }
 
     None
@@ -590,10 +592,7 @@ fn core_fsmonitor_overrides_command(cmd_low: &str) -> bool {
     false
 }
 
-fn detect_git_exec_or_vault_tamper_command(
-    cmd_low: &str,
-    unrestricted_personal_access: bool,
-) -> Option<&'static str> {
+fn detect_git_exec_or_vault_tamper_command(cmd_low: &str) -> Option<&'static str> {
     if core_fsmonitor_overrides_command(cmd_low) {
         return Some(
             "Overriding Git execution hooks, fsmonitor, SSH command, or ext protocol via shell commands is prohibited.",
@@ -613,11 +612,10 @@ fn detect_git_exec_or_vault_tamper_command(
             );
         }
     }
-    if !unrestricted_personal_access
-        && (cmd_low.contains(".vault.key")
-            || cmd_low.contains(".seal_locks")
-            || cmd_low.contains(".host_roots.json")
-            || cmd_low.contains(".quarantine_notified.json"))
+    if cmd_low.contains(".vault.key")
+        || cmd_low.contains(".seal_locks")
+        || cmd_low.contains(".host_roots.json")
+        || cmd_low.contains(".quarantine_notified.json")
     {
         return Some(
             "Direct shell access to LibreDB '.vault.key', '.seal_locks', '.host_roots.json', or '.quarantine_notified.json' security state is prohibited.",

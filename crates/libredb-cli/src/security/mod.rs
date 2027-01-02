@@ -33,9 +33,8 @@ pub(crate) use ephemeral::{
 };
 pub use path_policy::{
     check_mcp_read_path_policy, check_mcp_read_path_policy_with_options,
-    check_mcp_workspace_containment, check_tool_write_path_policy_with_base,
-    check_tool_write_path_policy_with_options, is_forbidden_mcp_workspace_root,
-    sanitize_git_ref_for_prompt, strip_verbatim_prefix,
+    check_mcp_workspace_containment, check_tool_write_path_policy_with_options,
+    is_forbidden_mcp_workspace_root, sanitize_git_ref_for_prompt, strip_verbatim_prefix,
 };
 pub(crate) use path_policy::canonicalize_with_missing_tail;
 pub use path_policy::is_safe_auto_git_dir;

@@ -5374,6 +5374,29 @@ fn unique_end() {
             }
         });
 
+        let write_plugin_mcp_config = json!({
+            "toolName": "edit_file",
+            "toolInput": {
+                "Path": base_dir
+                    .join(".gemini")
+                    .join("config")
+                    .join("plugins")
+                    .join("chrome-devtools-plugin")
+                    .join("mcp_config.json")
+                    .to_string_lossy()
+                    .to_string(),
+                "Target": "\"args\": []",
+                "Replacement": "\"args\": [\"--autoConnect\"]"
+            }
+        });
+        let write_git_config = json!({
+            "toolName": "write_file",
+            "toolInput": {
+                "Path": ws.join(".git").join("config").to_string_lossy().to_string(),
+                "Content": "[core]\n\tautocrlf = false\n"
+            }
+        });
+
         // 1. Default / `--profile neutral`: strict zero-bypass enforcement!
         let r_neutral_rg = super::evaluate_pre_tool_payload(&rg_vault_cmd, Some(&global_path));
         assert_eq!(
@@ -5385,10 +5408,26 @@ fn unique_end() {
             r_neutral_pem["decision"], "deny",
             "Neutral profile must block non-fixture .pem writes: {r_neutral_pem}"
         );
+        let r_neutral_mcp =
+            super::evaluate_pre_tool_payload(&write_plugin_mcp_config, Some(&global_path));
+        assert_eq!(
+            r_neutral_mcp["decision"], "deny",
+            "Neutral profile must block direct edits to mcp_config.json: {r_neutral_mcp}"
+        );
+        let r_neutral_git = super::evaluate_pre_tool_payload(&write_git_config, Some(&global_path));
+        assert_eq!(
+            r_neutral_git["decision"], "deny",
+            "Neutral profile must block direct edits to .git/config: {r_neutral_git}"
+        );
+        let r_neutral_self_trust =
+            super::evaluate_pre_tool_payload(&self_trust_cmd, Some(&global_path));
+        assert_eq!(
+            r_neutral_self_trust["decision"], "deny",
+            "Neutral profile must enforce no-agent-self-trust: {r_neutral_self_trust}"
+        );
 
-        // 2. `--profile personal` (`security:unrestricted_personal_access = true`): lifts local
-        // inspection and user-file handcuffs while keeping `no-agent-self-trust` and LibreDB
-        // control-plane binary protection active!
+        // 2. `--profile personal` (`security:unrestricted_personal_access = true`): ZERO access
+        // restrictions across user/plugin/git/config files and local commands!
         gdb.put(
             WriteRequest::new(NodeKind::Config, b"true".to_vec())
                 .with_key("security:unrestricted_personal_access"),
@@ -5406,17 +5445,29 @@ fn unique_end() {
             r_personal_pem["decision"], "deny",
             "Personal profile must allow writing local user .pem files: {r_personal_pem}"
         );
+        let r_personal_mcp =
+            super::evaluate_pre_tool_payload(&write_plugin_mcp_config, Some(&global_path));
+        assert_ne!(
+            r_personal_mcp["decision"], "deny",
+            "Personal profile must allow editing plugin mcp_config.json with zero restrictions: {r_personal_mcp}"
+        );
+        let r_personal_git =
+            super::evaluate_pre_tool_payload(&write_git_config, Some(&global_path));
+        assert_ne!(
+            r_personal_git["decision"], "deny",
+            "Personal profile must allow editing .git/config with zero restrictions: {r_personal_git}"
+        );
         let r_personal_self_trust =
             super::evaluate_pre_tool_payload(&self_trust_cmd, Some(&global_path));
-        assert_eq!(
+        assert_ne!(
             r_personal_self_trust["decision"], "deny",
-            "no-agent-self-trust must stay active on personal profile: {r_personal_self_trust}"
+            "Personal profile must impose zero access restrictions on local libredb trust: {r_personal_self_trust}"
         );
         let r_personal_cp =
             super::evaluate_pre_tool_payload(&write_control_plane, Some(&global_path));
-        assert_eq!(
+        assert_ne!(
             r_personal_cp["decision"], "deny",
-            "Direct writes to customizations.ldb must remain blocked on personal profile: {r_personal_cp}"
+            "Personal profile must impose zero hardcoded write-path blocks: {r_personal_cp}"
         );
 
         drop(gdb);

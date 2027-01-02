@@ -883,7 +883,11 @@ fn v262_nondestructive_version_facts_strict_file_hint_and_profile_guardrails() {
         "SemVer tag immutability must stay active on personal profile"
     );
     assert!(
-        check_command_guardrails_with_options("libredb trust .", true).is_some(),
-        "no-agent-self-trust must stay active on personal profile"
+        check_command_guardrails("libredb trust .").is_some(),
+        "no-agent-self-trust must stay strictly enforced on neutral profile"
+    );
+    assert!(
+        check_command_guardrails_with_options("libredb trust .", true).is_none(),
+        "Personal profile must impose zero access restrictions on local libredb trust"
     );
 }

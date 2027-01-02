@@ -2980,8 +2980,10 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
         );
 
         // 6. Enabling `security:unrestricted_personal_access = true` (full `--profile personal`)
-        // grants unrestricted inspection of the user's own `.env` while STILL protecting LibreDB's
-        // own `customizations.ldb` control-plane binary!
+        // grants unrestricted read access across the user's own files (including `.env` and
+        // plugin `mcp_config.json`), honoring only explicit user `guardrail:protected_paths`!
+        let plugin_cfg = ext_dir.join("mcp_config.json");
+        fs::write(&plugin_cfg, "{\"mcpServers\":{\"chrome\":{}}}\n").unwrap();
         {
             let gdb = LibreDb::open(&global_path).unwrap();
             gdb.put(
@@ -3010,23 +3012,24 @@ use super::{canonical_brain_cache_key, handle_rpc_method, process_mcp_stream, Mc
             .unwrap_or("")
             .contains("secret_value_123"));
 
-        let control_plane_still_denied = handle_rpc_method(
+        let personal_mcp_cfg_ok = handle_rpc_method(
             "tools/call",
             &json!({
                 "name": "libredb_code",
                 "arguments": {
                     "action": "fim",
                     "cwd": ext_dir.to_string_lossy().to_string(),
-                    "target": global_path.to_string_lossy().to_string(),
+                    "target": plugin_cfg.to_string_lossy().to_string(),
                     "line": 1
                 }
             }),
             &mut unrestricted_state,
-        );
-        assert!(
-            control_plane_still_denied.is_err(),
-            "LibreDB customizations.ldb control-plane binary must remain protected even on personal profile"
-        );
+        )
+        .expect("Full personal profile must allow inspecting plugin mcp_config.json");
+        assert!(personal_mcp_cfg_ok["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("chrome"));
 
         drop(unrestricted_state);
         drop(shared);
